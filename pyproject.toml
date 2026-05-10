@@ -1,0 +1,38 @@
+[project]
+name = "dst-say-pal"
+version = "0.1.0"
+description = "API, MCP, and agent control layer for Don't Starve Together dedicated servers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "mcp>=1.27.1",
+    "pydantic>=2.8.0",
+    "uvicorn>=0.30.0",
+    "websockets>=15.0.0",
+]
+
+[project.scripts]
+dst-say-pal-api = "dst_say_pal.api.cli:main"
+dst-say-pal-client = "dst_say_pal.cli.client:main"
+dst-say-pal-mcp = "dst_say_pal.mcp.server:main"
+dst-say-pal-agent = "dst_say_pal.agent.runner:main"
+
+[dependency-groups]
+dev = [
+    "anyio>=4.0.0",
+    "httpx>=0.28.1",
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "e2e: starts the real DST API server and dedicated server; opt in with DST_SAY_PAL_REAL_E2E=1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dst_say_pal"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,9 @@
+{
+  "install_dir": "~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server",
+  "klei_dir": "~/.klei/DoNotStarveTogether",
+  "cluster": "Cluster_1",
+  "shard": "Master",
+  "host": "127.0.0.1",
+  "port": 8765,
+  "use_console_flag": true
+}
