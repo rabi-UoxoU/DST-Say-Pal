@@ -112,15 +112,72 @@ uv run dst-say-pal-mcp --base-url http://127.0.0.1:8765 --timeout 420
 
 已注册的 MCP tools 包括 `dst_status`、`dst_regenerate_world`、`dst_announce`、`dst_save` 和 `dst_rollback`。
 
-以 stub 模式运行当前 Agent Host 边界：
+运行 Agent Host：
 
 ```bash
 uv run dst-say-pal-agent
-uv run dst-say-pal-agent --action dst_status
-uv run dst-say-pal-agent --action dst_announce --announce-message "Hello from the agent host"
+uv run dst-say-pal-agent --enable-periodic-observation
+uv run dst-say-pal-agent --disable-chat-trigger --enable-periodic-observation
+uv run dst-say-pal-agent --enable-event-bus
+uv run dst-say-pal-agent --enable-event-bus --event-queue-size 200 --event-overflow-policy drop_oldest
 ```
 
-默认情况下，agent 命令是 dry-run/stub 编排。`--execute` 会对已配置的 executor boundary 关闭 dry-run，但这一层仍然只是 Agent Host，不是模型 provider。
+`run` 是默认模式，用于 long-running Agent Host 编排。未启用 Event Bus 时，它保持兼容的候选事件 pipeline：从 API chat stream 和可选 periodic observation 触发事件，经过 Agent policy、decision provider 和 executor boundary 后才会调用已批准的 MCP-equivalent 动作。
+
+启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会把 `/ws/chat` payload 转成 `chat.message` Agent Event；后续 server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
+
+插件分两类：
+
+- 规则插件：确定性匹配事件。例如默认规则插件支持 `!status` 聊天命令并返回 `ProposedAction("dst_status", {})`。
+- LLM 插件：通过配置的 `ModelDecisionProvider` 决策，并把模型 no-action/action/malformed response 转成 `NoAction`、`ProposedAction` 或 `AuditOnly`。
+
+插件只返回结构化结果，不能拿到 executor/control client，也不能直接执行动作。所有 `ProposedAction` 仍必须经过 `AgentPolicy` 和 `MCPActionExecutor`/`ControlClientActionExecutor`；`NoAction` 和 `AuditOnly` 只写入审计。
+
+运行 diagnostic/stub mode：
+
+```bash
+uv run dst-say-pal-agent --mode diagnostic
+uv run dst-say-pal-agent --mode diagnostic --action dst_status
+uv run dst-say-pal-agent --mode diagnostic --action none
+uv run dst-say-pal-agent --mode diagnostic --action dst_announce --announce-message "Hello from the agent host"
+```
+
+diagnostic mode 使用本地 `FakeDecisionProvider` 和 `FakeMCPActionExecutor` 构造单次候选事件，适合验证 Agent Host policy、decision parsing、audit 和 dry-run 执行结果，不需要真实 DST server 或 MCP server。
+
+Agent Host 默认是 dry-run：
+
+```bash
+uv run dst-say-pal-agent --mode diagnostic --action dst_status
+uv run dst-say-pal-agent --mode diagnostic --action dst_announce --announce-message "Hello from the agent host"
+uv run dst-say-pal-agent --mode diagnostic --execute --action dst_announce --announce-message "Execute through configured executor"
+```
+
+默认情况下，agent 命令不会执行会修改服务器状态的动作。`--execute` 只关闭 Agent policy 的 dry-run guard；动作仍必须在 allowlist 内，并通过 executor boundary 的参数校验和 API control client。Agent Host 不直接导入 runtime manager，不直接接触 DST 进程，也不暴露任意 Lua 执行能力。
+
+Agent Host 主要配置字段和本地开发默认值：
+
+- `api_base_url` / `--api-base-url`：API base URL，默认 `http://127.0.0.1:8765`。
+- `enable_chat_trigger` / `--enable-chat-trigger`、`--disable-chat-trigger`：是否启用 chat stream trigger，默认启用。
+- `enable_periodic_observation` / `--enable-periodic-observation`、`--disable-periodic-observation`：是否启用周期性 status observation，默认关闭。
+- `enable_event_bus` / `--enable-event-bus`、`--disable-event-bus`：是否启用 Event Bus runtime，默认关闭。
+- `enable_chat_source` / `--enable-chat-source`、`--disable-chat-source`：Event Bus runtime 下是否启用 `/ws/chat` 聊天源，默认启用。
+- `enable_server_log_source` / `--enable-server-log-source`、`--disable-server-log-source`：预留给未来 server log API 源，默认关闭；当前实现提供 provider protocol 和 fake provider 用于测试。
+- `event_queue_size` / `--event-queue-size`：Event Bus 有界队列大小，默认 `100`。
+- `event_overflow_policy` / `--event-overflow-policy`：队列满时的策略，支持 `reject`、`drop_oldest`、`drop_newest`，默认 `reject`。
+- `plugin_timeout_seconds` / `--plugin-timeout-seconds`：单个插件处理超时时间，默认 `5.0` 秒。
+- `drain_event_bus_on_shutdown` / `--drain-event-bus-on-shutdown`、`--cancel-event-bus-on-shutdown`：关闭时是否 drain pending events，默认 drain。
+- `enable_rule_plugins` / `--enable-rule-plugins`、`--disable-rule-plugins`：是否启用内置规则插件，默认启用。
+- `enable_llm_plugin` / `--enable-llm-plugin`、`--disable-llm-plugin`：是否启用 LLM 决策插件，默认关闭；需要提供真实 provider 才适合生产使用。
+- `observation_interval_seconds` / `--observation-interval-seconds`：周期性 observation 间隔，默认 `30.0` 秒。
+- `sustained_unhealthy_seconds` / `--sustained-unhealthy-seconds`：健康状态持续异常多久后生成 observation event，默认 `60.0` 秒。
+- `cooldown_seconds` / `--cooldown-seconds`：动作冷却时间，默认 `30.0` 秒。
+- `dry_run` / `--dry-run`、`--execute`：是否只产生 dry-run execution result，默认 `true`。
+- `mutating_actions_disabled` / `--disable-mutating-actions`、`--allow-mutating-actions`：是否禁用会修改服务器状态的动作，默认 `false`。
+- `state_path` / `--state-path`：可选 JSON 状态文件路径；默认不持久化，使用内存状态。
+- `action_allowlist` / `--action-allowlist`：允许的动作名，默认 `dst_announce,dst_regenerate_world,dst_rollback,dst_save,dst_status`。
+- `ignored_players`、`ignored_messages`、`ignored_categories`：事件过滤配置，默认空。
+- `sensitive_action_policy`、`authorized_players`、`player_roles`、`authorized_roles`：敏感动作授权配置，默认空。
+- `max_actions_per_window`、`action_frequency_window_seconds`：动作频率限制，默认不限制动作数量，窗口为 `60.0` 秒。
 
 ## API Surface
 

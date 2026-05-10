@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import pytest
+
+from dst_say_pal.agent.event_model import AgentEvent
+from dst_say_pal.agent.plugins import (
+    AuditOnly,
+    EmitEvent,
+    MalformedPluginResultError,
+    NoAction,
+    PluginContext,
+    ProposedAction,
+    serialize_plugin_result,
+    subscriptions_match,
+    validate_plugin_result,
+)
+
+
+def test_plugin_context_serializes_without_executor_boundary() -> None:
+    context = PluginContext(
+        correlation_id="corr-1",
+        context={"recent_chat": []},
+        state={"cursor": "abc"},
+        metadata={"plugin_timeout_seconds": 1.0},
+    )
+
+    assert context.to_dict() == {
+        "correlation_id": "corr-1",
+        "context": {"recent_chat": []},
+        "state": {"cursor": "abc"},
+        "metadata": {"plugin_timeout_seconds": 1.0},
+    }
+    assert "executor" not in context.to_dict()
+    assert "client" not in context.to_dict()
+
+
+def test_subscriptions_match_exact_source_wildcard_and_global_wildcard() -> None:
+    assert subscriptions_match(frozenset({"chat.message"}), "chat.message")
+    assert subscriptions_match(frozenset({"server_log.*"}), "server_log.condition")
+    assert subscriptions_match(frozenset({"*"}), "internal.diagnostic")
+    assert not subscriptions_match(frozenset({"chat.message"}), "server_log.condition")
+
+
+def test_no_action_validation_and_serialization() -> None:
+    result = validate_plugin_result(NoAction(reason="not matched"))
+
+    assert result == NoAction(reason="not matched")
+    assert serialize_plugin_result(result) == {
+        "result_type": "no_action",
+        "reason": "not matched",
+    }
+
+
+def test_audit_only_serialization_bounds_payload() -> None:
+    result = AuditOnly(
+        payload={
+            "summary": "observed",
+            "detail": "x" * 600,
+        },
+        severity="warning",
+    )
+
+    serialized = serialize_plugin_result(result)
+
+    assert serialized["result_type"] == "audit_only"
+    assert serialized["severity"] == "warning"
+    assert serialized["payload"]["summary"] == "observed"
+    assert serialized["payload"]["detail"].endswith("...[truncated]")
+
+
+def test_proposed_action_validation_and_serialization() -> None:
+    result = ProposedAction(
+        action_name="dst_announce",
+        arguments={"message": "hello"},
+        rationale="player requested it",
+    )
+
+    serialized = serialize_plugin_result(result)
+
+    assert serialized == {
+        "result_type": "proposed_action",
+        "action_name": "dst_announce",
+        "arguments": {"message": "hello"},
+        "rationale": "player requested it",
+    }
+
+
+def test_emit_event_validation_and_serialization() -> None:
+    event = AgentEvent.create(
+        source="plugin:test",
+        type="plugin.emitted",
+        event_id="plugin-event-1",
+        correlation_id="corr-parent",
+        payload={"reason": "derived"},
+        created_at=10.0,
+    )
+
+    serialized = serialize_plugin_result(EmitEvent(event))
+
+    assert serialized["result_type"] == "emit_event"
+    assert serialized["event"]["event_id"] == "plugin-event-1"
+    assert serialized["event"]["correlation_id"] == "corr-parent"
+    assert serialized["event"]["payload"] == {"reason": "derived"}
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    (
+        ({"result_type": "no_action"}, "unsupported plugin result type"),
+        (NoAction(reason=""), "NoAction.reason"),
+        (AuditOnly(payload={}, severity=""), "AuditOnly.severity"),
+        (ProposedAction(action_name="", arguments={}), "ProposedAction.action_name"),
+        (ProposedAction(action_name="dst_status", arguments={1: "bad"}), "arguments keys"),
+        (ProposedAction(action_name="dst_status", arguments={}, rationale=123), "rationale"),
+    ),
+)
+def test_malformed_plugin_results_are_rejected(result: object, message: str) -> None:
+    with pytest.raises(MalformedPluginResultError, match=message):
+        validate_plugin_result(result)
