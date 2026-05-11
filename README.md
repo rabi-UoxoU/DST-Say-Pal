@@ -2,7 +2,7 @@
 
 `dst-say-pal` 是饥荒联机版（Don't Starve Together）的游戏助手型Agent。项目拆分为三个协作组件：
 
-- **API**：拥有服务器运行时边界。它负责监督 DST 进程，暴露 health/status/job 等事实状态，推送聊天事件，并接收经过批准的控制请求。
+- **API**：拥有服务器运行时边界。它负责监督 DST 进程，暴露 admin/server 状态、job 和原始日志流，并接收经过批准的控制请求。
 - **MCP**：向 MCP 客户端暴露一组很小的工具接口。工具通过共享的 control client 调用 HTTP API；MCP 层不直接执行 Lua，也不直接接触服务器进程。
 - **Agent**：Agent Host 编排层。它把候选事件转换为经过策略检查的决策，并可选择触发 MCP 动作。它不是模型 provider，也不内置 LLM 服务。
 
@@ -36,7 +36,8 @@ uv run dst-say-pal-api serve --config dst_api_config.json
   "shard": "Master",
   "host": "127.0.0.1",
   "port": 8765,
-  "use_console_flag": true
+  "use_console_flag": true,
+  "auto_start_server": true
 }
 ```
 
@@ -49,6 +50,7 @@ uv run dst-say-pal-api serve --config dst_api_config.json
 - `host`：HTTP API 绑定地址。
 - `port`：HTTP API 绑定端口。
 - `use_console_flag`：是否用 console flag 启动 DST。
+- `auto_start_server`：API 启动时是否自动启动 DST Server，默认 `true`。设为 `false` 时 API 控制面会先上线，之后通过 `start` 控制命令启动 Server。
 
 带 `DST_SAY_PAL_` 前缀的环境变量会覆盖配置文件中的值：
 
@@ -60,6 +62,7 @@ DST_SAY_PAL_SHARD=Master
 DST_SAY_PAL_HOST=127.0.0.1
 DST_SAY_PAL_PORT=8765
 DST_SAY_PAL_USE_CONSOLE_FLAG=true
+DST_SAY_PAL_AUTO_START_SERVER=true
 ```
 
 MCP server 连接配置使用：
@@ -88,17 +91,24 @@ uv run dst-say-pal-api serve \
   --shard Master
 ```
 
+如果只启动 API 控制面而不立即启动 DST Server：
+
+```bash
+uv run dst-say-pal-api serve --config dst_api_config.json --no-auto-start-server
+```
+
 使用手动 HTTP client：
 
 ```bash
 uv run dst-say-pal-client status
+uv run dst-say-pal-client start
 uv run dst-say-pal-client announce "Server restart in five minutes"
 uv run dst-say-pal-client save
 uv run dst-say-pal-client rollback --days 1
 uv run dst-say-pal-client regenerate-world
 ```
 
-client 还支持 `clear-queue`、`job`、`reset`、`stop`、`skip`、`gather-players`、`count-prefabs` 和 `count-tagged`。可以通过 `--base-url` 和 `--timeout` 指向非默认 API：
+除 `start` 和 `stop` 外，依赖在线 Server 的命令不会隐式启动 DST Server；如果 Server 未运行，客户端会收到 `server_unavailable` 错误。client 还支持 `clear-queue`、`job`、`reset`、`stop`、`skip`、`gather-players`、`count-prefabs` 和 `count-tagged`。可以通过 `--base-url` 和 `--timeout` 指向非默认 API：
 
 ```bash
 uv run dst-say-pal-client --base-url http://127.0.0.1:8765 --timeout 30 status
@@ -110,7 +120,7 @@ uv run dst-say-pal-client --base-url http://127.0.0.1:8765 --timeout 30 status
 uv run dst-say-pal-mcp --base-url http://127.0.0.1:8765 --timeout 420
 ```
 
-已注册的 MCP tools 包括 `dst_status`、`dst_regenerate_world`、`dst_announce`、`dst_save` 和 `dst_rollback`。
+已注册的 MCP tools 包括 `dst_status`、`dst_start`、`dst_regenerate_world`、`dst_announce`、`dst_save` 和 `dst_rollback`。
 
 运行 Agent Host：
 
@@ -122,9 +132,9 @@ uv run dst-say-pal-agent --enable-event-bus
 uv run dst-say-pal-agent --enable-event-bus --event-queue-size 200 --event-overflow-policy drop_oldest
 ```
 
-`run` 是默认模式，用于 long-running Agent Host 编排。未启用 Event Bus 时，它保持兼容的候选事件 pipeline：从 API chat stream 和可选 periodic observation 触发事件，经过 Agent policy、decision provider 和 executor boundary 后才会调用已批准的 MCP-equivalent 动作。
+`run` 是默认模式，用于 long-running Agent Host 编排。未启用 Event Bus 时，它保持兼容的候选事件 pipeline：从 API raw chat log stream 和可选 periodic observation 触发事件，经过 Agent policy、decision provider 和 executor boundary 后才会调用已批准的 MCP-equivalent 动作。
 
-启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会把 `/ws/chat` payload 转成 `chat.message` Agent Event；后续 server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
+启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会订阅 `/server/stream/logs/chat` 的原始 `server_chat_log.txt` 行流，并在 Agent Host 内解析为 `chat.message` Agent Event；server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
 
 插件分两类：
 
@@ -160,7 +170,7 @@ Agent Host 主要配置字段和本地开发默认值：
 - `enable_chat_trigger` / `--enable-chat-trigger`、`--disable-chat-trigger`：是否启用 chat stream trigger，默认启用。
 - `enable_periodic_observation` / `--enable-periodic-observation`、`--disable-periodic-observation`：是否启用周期性 status observation，默认关闭。
 - `enable_event_bus` / `--enable-event-bus`、`--disable-event-bus`：是否启用 Event Bus runtime，默认关闭。
-- `enable_chat_source` / `--enable-chat-source`、`--disable-chat-source`：Event Bus runtime 下是否启用 `/ws/chat` 聊天源，默认启用。
+- `enable_chat_source` / `--enable-chat-source`、`--disable-chat-source`：Event Bus runtime 下是否启用 `/server/stream/logs/chat` raw chat log 源，默认启用。
 - `enable_server_log_source` / `--enable-server-log-source`、`--disable-server-log-source`：预留给未来 server log API 源，默认关闭；当前实现提供 provider protocol 和 fake provider 用于测试。
 - `event_queue_size` / `--event-queue-size`：Event Bus 有界队列大小，默认 `100`。
 - `event_overflow_policy` / `--event-overflow-policy`：队列满时的策略，支持 `reject`、`drop_oldest`、`drop_newest`，默认 `reject`。
@@ -174,7 +184,7 @@ Agent Host 主要配置字段和本地开发默认值：
 - `dry_run` / `--dry-run`、`--execute`：是否只产生 dry-run execution result，默认 `true`。
 - `mutating_actions_disabled` / `--disable-mutating-actions`、`--allow-mutating-actions`：是否禁用会修改服务器状态的动作，默认 `false`。
 - `state_path` / `--state-path`：可选 JSON 状态文件路径；默认不持久化，使用内存状态。
-- `action_allowlist` / `--action-allowlist`：允许的动作名，默认 `dst_announce,dst_regenerate_world,dst_rollback,dst_save,dst_status`。
+- `action_allowlist` / `--action-allowlist`：允许的动作名，默认 `dst_announce,dst_start,dst_status`。
 - `ignored_players`、`ignored_messages`、`ignored_categories`：事件过滤配置，默认空。
 - `sensitive_action_policy`、`authorized_players`、`player_roles`、`authorized_roles`：敏感动作授权配置，默认空。
 - `max_actions_per_window`、`action_frequency_window_seconds`：动作频率限制，默认不限制动作数量，窗口为 `60.0` 秒。
@@ -183,23 +193,28 @@ Agent Host 主要配置字段和本地开发默认值：
 
 HTTP API 暴露以下接口：
 
-- `GET /health`
-- `GET /status`
-- `GET /jobs/{job_id}`
-- `POST /queue/clear`
-- `POST /stop`
-- `POST /regenerate-world`
-- `POST /announce`
-- `POST /save`
-- `POST /rollback`
-- `POST /reset`
-- `POST /skip`
-- `POST /players/gather`
-- `POST /prefabs/count`
-- `POST /tags/count`
-- `WS /ws/chat`
+- `GET /admin/health`
+- `POST /admin/reload`
+- `GET /server/status`
+- `POST /server/start`
+- `POST /server/stop`
+- `POST /server/regenerate-world`
+- `POST /server/announce`
+- `POST /server/save`
+- `POST /server/rollback`
+- `POST /server/reset`
+- `POST /server/skip`
+- `POST /server/players/gather`
+- `POST /server/prefabs/count`
+- `POST /server/tags/count`
+- `GET /server/jobs/{job_id}`
+- `POST /server/jobs/clear`
+- `GET /server/logs/server`
+- `GET /server/logs/chat`
+- `WS /server/stream/logs/server`
+- `WS /server/stream/logs/chat`
 
-事实状态和事件通过 API 的 status、job、health 和 chat endpoints 向外流出。会修改服务器状态的操作由 API runtime boundary 排队或执行。
+事实状态和事件通过 API 的 admin、server status、job 和 raw log endpoints 向外流出。API 不提供解析后的 chat event endpoint；Agent Host 从 raw chat log stream 中解析聊天事件。会修改服务器状态的操作由 API runtime boundary 排队或执行。
 
 ## 开发
 

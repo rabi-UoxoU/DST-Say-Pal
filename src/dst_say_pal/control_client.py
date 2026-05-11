@@ -248,13 +248,16 @@ class ControlClient:
         )
 
     def status(self) -> ControlSuccessResponse:
-        return self.request_success("GET", "/status")
+        return self.request_success("GET", "/server/status")
+
+    def start(self) -> ControlSuccessResponse:
+        return self.request_success("POST", "/server/start", {})
 
     def clear_queue(self) -> ControlSuccessResponse:
-        return self.request_success("POST", "/queue/clear", {})
+        return self.request_success("POST", "/server/jobs/clear", {})
 
     def get_job(self, job_id: str) -> ControlSuccessResponse:
-        return self.request_success("GET", f"/jobs/{urllib.parse.quote(job_id, safe='')}")
+        return self.request_success("GET", f"/server/jobs/{urllib.parse.quote(job_id, safe='')}")
 
     def announce(
         self,
@@ -266,21 +269,21 @@ class ControlClient:
     ) -> ControlSuccessResponse:
         return self.request_success(
             "POST",
-            "/announce",
+            "/server/announce",
             _payload(message=message, interval=interval, category=category, timeout=timeout),
         )
 
     def save(self, *, timeout: float = 30.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/save", {"timeout": timeout})
+        return self.request_success("POST", "/server/save", {"timeout": timeout})
 
     def rollback(self, *, days: int = 1, timeout: float = 180.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/rollback", {"days": days, "timeout": timeout})
+        return self.request_success("POST", "/server/rollback", {"days": days, "timeout": timeout})
 
     def reset(self, *, timeout: float = 180.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/reset", {"timeout": timeout})
+        return self.request_success("POST", "/server/reset", {"timeout": timeout})
 
     def regenerate_world(self, *, timeout: float = 360.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/regenerate-world", {"timeout": timeout})
+        return self.request_success("POST", "/server/regenerate-world", {"timeout": timeout})
 
     def stop(
         self,
@@ -291,21 +294,21 @@ class ControlClient:
     ) -> ControlSuccessResponse:
         return self.request_success(
             "POST",
-            "/stop",
+            "/server/stop",
             {"grace_timeout": grace_timeout, "kill_timeout": kill_timeout, "save": save},
         )
 
     def skip(self, *, days: float = 1.0, timeout: float = 60.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/skip", {"days": days, "timeout": timeout})
+        return self.request_success("POST", "/server/skip", {"days": days, "timeout": timeout})
 
     def gather_players(self, *, timeout: float = 15.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/players/gather", {"timeout": timeout})
+        return self.request_success("POST", "/server/players/gather", {"timeout": timeout})
 
     def count_prefabs(self, prefab: str, *, timeout: float = 15.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/prefabs/count", {"prefab": prefab, "timeout": timeout})
+        return self.request_success("POST", "/server/prefabs/count", {"prefab": prefab, "timeout": timeout})
 
     def count_tagged(self, tag: str, *, timeout: float = 15.0) -> ControlSuccessResponse:
-        return self.request_success("POST", "/tags/count", {"tag": tag, "timeout": timeout})
+        return self.request_success("POST", "/server/tags/count", {"tag": tag, "timeout": timeout})
 
 
 def _payload(**values: Any) -> dict[str, Any]:

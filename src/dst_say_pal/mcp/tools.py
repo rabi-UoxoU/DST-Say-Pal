@@ -19,6 +19,8 @@ from dst_say_pal.mcp.schemas import (
 class DSTControlClient(Protocol):
     def status(self) -> ControlSuccessResponse: ...
 
+    def start(self) -> ControlSuccessResponse: ...
+
     def regenerate_world(self, *, timeout: float) -> ControlSuccessResponse: ...
 
     def announce(
@@ -91,6 +93,12 @@ def register_tools(server: FastMCP, client_factory: ClientFactory) -> FastMCP:
         return client_tool_result("dst_status", lambda: client_factory().status())
 
     _set_strict_empty_tool_schema(server, "dst_status")
+
+    @server.tool(name="dst_start", structured_output=False)
+    def dst_start() -> MCPToolResult:
+        return client_tool_result("dst_start", lambda: client_factory().start())
+
+    _set_strict_empty_tool_schema(server, "dst_start")
 
     @server.tool(name="dst_regenerate_world", structured_output=False)
     def dst_regenerate_world(

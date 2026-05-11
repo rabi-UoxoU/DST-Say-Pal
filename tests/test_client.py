@@ -65,8 +65,10 @@ def test_control_client_normalizes_base_url_and_builds_relative_urls() -> None:
 
     assert client.base_url == "http://api.example:9000/root"
     assert client.request_timeout == 1.25
-    assert client.build_url("/status") == "http://api.example:9000/root/status"
-    assert client.build_url("jobs/abc?include=detail") == "http://api.example:9000/root/jobs/abc?include=detail"
+    assert client.build_url("/server/status") == "http://api.example:9000/root/server/status"
+    assert client.build_url("server/jobs/abc?include=detail") == (
+        "http://api.example:9000/root/server/jobs/abc?include=detail"
+    )
 
 
 def test_control_client_rejects_invalid_url_and_request_shapes() -> None:
@@ -75,25 +77,25 @@ def test_control_client_rejects_invalid_url_and_request_shapes() -> None:
     with pytest.raises(ValueError, match="base_url must not be empty"):
         ControlClient(base_url="/")
     with pytest.raises(ValueError, match="endpoint must be a relative API path"):
-        client.build_url("http://api.example:9000/status")
+        client.build_url("http://api.example:9000/server/status")
     with pytest.raises(ValueError, match="GET requests cannot include"):
-        client.build_request("GET", "/status", {"unexpected": True})
+        client.build_request("GET", "/server/status", {"unexpected": True})
     with pytest.raises(ValueError, match="unsupported HTTP method"):
-        client.build_request("DELETE", "/status")
+        client.build_request("DELETE", "/server/status")
 
 
 def test_control_client_builds_json_post_request_and_sends_configured_timeout() -> None:
     opener = RecordingOpener(ConfigurableFakeHTTPResponse(202, b'{"queued": true}'))
     client = ControlClient(base_url="http://api.example:9000", timeout=6.5, opener=opener)
 
-    response = client.request_success("POST", "/announce", {"message": "hello", "timeout": 5})
+    response = client.request_success("POST", "/server/announce", {"message": "hello", "timeout": 5})
 
     assert response == {"http_status": 202, "body": {"queued": True}}
     assert len(opener.requests) == 1
     request, data, timeout = opener.requests[0]
     assert data is None
     assert timeout == 6.5
-    assert request.get_full_url() == "http://api.example:9000/announce"
+    assert request.get_full_url() == "http://api.example:9000/server/announce"
     assert request.get_method() == "POST"
     assert request.get_header("Accept") == "application/json"
     assert request.get_header("Content-type") == "application/json"
@@ -102,7 +104,7 @@ def test_control_client_builds_json_post_request_and_sends_configured_timeout() 
 
 def test_control_client_maps_http_error_to_normalized_error() -> None:
     http_error = urllib.error.HTTPError(
-        "http://api.example:9000/status",
+        "http://api.example:9000/server/status",
         503,
         "Service Unavailable",
         hdrs={},
@@ -115,9 +117,9 @@ def test_control_client_maps_http_error_to_normalized_error() -> None:
 
     assert exc_info.value.to_dict() == {
         "error": {
-            "operation": "GET /status",
+            "operation": "GET /server/status",
             "category": "upstream",
-            "endpoint": "/status",
+            "endpoint": "/server/status",
             "error_type": "http_error",
             "http_status": 503,
             "body": {"detail": "maintenance"},
@@ -137,9 +139,9 @@ def test_control_client_maps_transport_error_without_leaking_exception_details()
     error = exc_info.value.to_dict()
     assert error == {
         "error": {
-            "operation": "POST /save",
+            "operation": "POST /server/save",
             "category": "transport",
-            "endpoint": "/save",
+            "endpoint": "/server/save",
             "error_type": "timeout",
         }
     }
@@ -152,15 +154,15 @@ def test_control_client_rejects_invalid_success_json() -> None:
     with pytest.raises(ControlClientError) as exc_info:
         client.to_success_response(
             ControlHttpResponse(status=200, body=b'["ok"]'),
-            operation="GET /status",
-            endpoint="/status",
+            operation="GET /server/status",
+            endpoint="/server/status",
         )
 
     assert exc_info.value.to_dict() == {
         "error": {
-            "operation": "GET /status",
+            "operation": "GET /server/status",
             "category": "upstream",
-            "endpoint": "/status",
+            "endpoint": "/server/status",
             "error_type": "invalid_json_body",
             "http_status": 200,
             "body": ["ok"],
@@ -171,38 +173,39 @@ def test_control_client_rejects_invalid_success_json() -> None:
 @pytest.mark.parametrize(
     ("method_name", "args", "kwargs", "expected_call"),
     [
-        ("status", (), {}, ("GET", "/status", None)),
-        ("clear_queue", (), {}, ("POST", "/queue/clear", {})),
-        ("get_job", ("job/1",), {}, ("GET", "/jobs/job%2F1", None)),
+        ("status", (), {}, ("GET", "/server/status", None)),
+        ("start", (), {}, ("POST", "/server/start", {})),
+        ("clear_queue", (), {}, ("POST", "/server/jobs/clear", {})),
+        ("get_job", ("job/1",), {}, ("GET", "/server/jobs/job%2F1", None)),
         (
             "announce",
             ("hello",),
             {"interval": 60, "category": "system", "timeout": 9},
-            ("POST", "/announce", {"message": "hello", "interval": 60, "category": "system", "timeout": 9}),
+            ("POST", "/server/announce", {"message": "hello", "interval": 60, "category": "system", "timeout": 9}),
         ),
-        ("save", (), {"timeout": 22}, ("POST", "/save", {"timeout": 22})),
-        ("rollback", (), {"days": 2, "timeout": 44}, ("POST", "/rollback", {"days": 2, "timeout": 44})),
-        ("reset", (), {"timeout": 55}, ("POST", "/reset", {"timeout": 55})),
-        ("regenerate_world", (), {"timeout": 66}, ("POST", "/regenerate-world", {"timeout": 66})),
+        ("save", (), {"timeout": 22}, ("POST", "/server/save", {"timeout": 22})),
+        ("rollback", (), {"days": 2, "timeout": 44}, ("POST", "/server/rollback", {"days": 2, "timeout": 44})),
+        ("reset", (), {"timeout": 55}, ("POST", "/server/reset", {"timeout": 55})),
+        ("regenerate_world", (), {"timeout": 66}, ("POST", "/server/regenerate-world", {"timeout": 66})),
         (
             "stop",
             (),
             {"grace_timeout": 11, "kill_timeout": 4, "save": False},
-            ("POST", "/stop", {"grace_timeout": 11, "kill_timeout": 4, "save": False}),
+            ("POST", "/server/stop", {"grace_timeout": 11, "kill_timeout": 4, "save": False}),
         ),
-        ("skip", (), {"days": 1.5, "timeout": 33}, ("POST", "/skip", {"days": 1.5, "timeout": 33})),
-        ("gather_players", (), {"timeout": 15}, ("POST", "/players/gather", {"timeout": 15})),
+        ("skip", (), {"days": 1.5, "timeout": 33}, ("POST", "/server/skip", {"days": 1.5, "timeout": 33})),
+        ("gather_players", (), {"timeout": 15}, ("POST", "/server/players/gather", {"timeout": 15})),
         (
             "count_prefabs",
             ("chester",),
             {"timeout": 9},
-            ("POST", "/prefabs/count", {"prefab": "chester", "timeout": 9}),
+            ("POST", "/server/prefabs/count", {"prefab": "chester", "timeout": 9}),
         ),
         (
             "count_tagged",
             ("structure",),
             {"timeout": 8},
-            ("POST", "/tags/count", {"tag": "structure", "timeout": 8}),
+            ("POST", "/server/tags/count", {"tag": "structure", "timeout": 8}),
         ),
     ],
 )
@@ -262,6 +265,10 @@ def test_cli_subcommands_call_method_level_client_and_output_json(
         def __init__(self, base_url: str, timeout: float) -> None:
             pass
 
+        def start(self) -> dict[str, object]:
+            calls.append(("start", (), {}))
+            return {"http_status": 200, "body": {"start_requested": True}}
+
         def announce(self, *args: object, **kwargs: object) -> dict[str, object]:
             calls.append(("announce", args, kwargs))
             return {"http_status": 202, "body": {"status": "queued"}}
@@ -272,44 +279,50 @@ def test_cli_subcommands_call_method_level_client_and_output_json(
 
     monkeypatch.setattr(client_cli, "ControlClient", FakeControlClient)
 
+    assert client_cli.main(["start"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"http_status": 200, "body": {"start_requested": True}}
     assert client_cli.main(["announce", "hello", "--interval", "60", "--category", "system"]) == 0
     assert json.loads(capsys.readouterr().out) == {"http_status": 202, "body": {"status": "queued"}}
     assert client_cli.main(["count-prefabs", "chester", "--server-timeout", "9"]) == 0
     assert json.loads(capsys.readouterr().out) == {"http_status": 200, "body": {"count": 1}}
     assert calls == [
+        ("start", (), {}),
         ("announce", ("hello",), {"interval": 60.0, "category": "system", "timeout": 10.0}),
         ("count_prefabs", ("chester",), {"timeout": 9.0}),
     ]
 
 
-def test_cli_outputs_normalized_http_error_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_outputs_normalized_server_unavailable_error_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     class FakeControlClient:
         def __init__(self, base_url: str, timeout: float) -> None:
             pass
 
-        def get_job(self, job_id: str) -> dict[str, object]:
+        def save(self, *, timeout: float = 30.0) -> dict[str, object]:
             raise ControlClientError(
-                operation="GET /jobs/missing",
+                operation="POST /server/save",
                 category="upstream",
-                endpoint="/jobs/missing",
+                endpoint="/server/save",
                 error_type="http_error",
-                http_status=404,
-                body={"detail": {"error": "not found"}},
+                http_status=409,
+                body={"detail": {"error": "server_unavailable"}},
             )
 
     monkeypatch.setattr(client_cli, "ControlClient", FakeControlClient)
 
-    return_code = client_cli.main(["job", "missing"])
+    return_code = client_cli.main(["save"])
 
     assert return_code == 1
     assert json.loads(capsys.readouterr().out) == {
         "error": {
-            "operation": "GET /jobs/missing",
+            "operation": "POST /server/save",
             "category": "upstream",
-            "endpoint": "/jobs/missing",
+            "endpoint": "/server/save",
             "error_type": "http_error",
-            "http_status": 404,
-            "body": {"detail": {"error": "not found"}},
+            "http_status": 409,
+            "body": {"detail": {"error": "server_unavailable"}},
         }
     }
 

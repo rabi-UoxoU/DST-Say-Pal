@@ -28,6 +28,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status")
+    sub.add_parser("start")
     sub.add_parser("clear-queue")
 
     job = sub.add_parser("job")
@@ -78,6 +79,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _run_command(client: ControlClient, args: argparse.Namespace) -> dict[str, object]:
     if args.command == "status":
         return client.status()
+    if args.command == "start":
+        return client.start()
     if args.command == "clear-queue":
         return client.clear_queue()
     if args.command == "job":

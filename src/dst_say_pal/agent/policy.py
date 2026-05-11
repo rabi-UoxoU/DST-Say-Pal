@@ -10,8 +10,8 @@ from dst_say_pal.agent.events import CandidateEvent
 from dst_say_pal.agent.state import InMemoryAgentState
 
 
-DEFAULT_ACTION_ALLOWLIST = frozenset({"dst_status", "dst_announce"})
-MUTATING_ACTIONS = frozenset({"dst_announce", "dst_save", "dst_rollback", "dst_regenerate_world"})
+DEFAULT_ACTION_ALLOWLIST = frozenset({"dst_status", "dst_start", "dst_announce"})
+MUTATING_ACTIONS = frozenset({"dst_start", "dst_announce", "dst_save", "dst_rollback", "dst_regenerate_world"})
 HIGH_RISK_ACTIONS = frozenset({"dst_rollback", "dst_regenerate_world"})
 SENSITIVE_ACTIONS = frozenset({"dst_save", "dst_rollback", "dst_regenerate_world"})
 
@@ -73,7 +73,7 @@ class AgentPolicy:
     def classify_risk(self, action_name: str | None) -> RiskLevel:
         if action_name in HIGH_RISK_ACTIONS:
             return RiskLevel.HIGH
-        if action_name in {"dst_announce", "dst_save"}:
+        if action_name in {"dst_start", "dst_announce", "dst_save"}:
             return RiskLevel.MEDIUM
         return RiskLevel.LOW
 

@@ -12,6 +12,7 @@ from dst_say_pal.mcp.schemas import ANNOUNCE_CATEGORY_PATTERN
 APPROVED_ACTIONS = frozenset(
     {
         "dst_status",
+        "dst_start",
         "dst_announce",
         "dst_save",
         "dst_rollback",
@@ -132,6 +133,10 @@ class ControlClientActionExecutor:
         if action_name == "dst_status":
             self._forbid_extra_arguments(action_name, arguments, frozenset())
             return self._client_factory().status()
+
+        if action_name == "dst_start":
+            self._forbid_extra_arguments(action_name, arguments, frozenset())
+            return self._client_factory().start()
 
         if action_name == "dst_announce":
             self._forbid_extra_arguments(

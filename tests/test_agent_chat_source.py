@@ -10,6 +10,8 @@ from dst_say_pal.agent.plugins import NoAction, PluginContext
 from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import ChatEventSource, chat_agent_event_from_websocket_message
 
+CHAT_LOG_PATH = "/tmp/server_chat_log.txt"
+
 
 class RecordingPlugin:
     name = "recording"
@@ -75,28 +77,47 @@ def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def test_chat_websocket_payload_converts_to_agent_event() -> None:
+def raw_chat_line(
+    line: str,
+    *,
+    offset: int,
+    detected_at: float = 1.0,
+    path: str = CHAT_LOG_PATH,
+) -> dict[str, object]:
+    encoded = line.encode("utf-8")
+    return {
+        "type": "log_line",
+        "source": "server_chat_log",
+        "path": path,
+        "offset": offset,
+        "next_offset": offset + len(encoded) + 1,
+        "line": line,
+        "line_hash": f"hash-{offset}",
+        "detected_at": detected_at,
+    }
+
+
+def test_raw_chat_log_payload_converts_to_agent_event() -> None:
     event = chat_agent_event_from_websocket_message(
-        {
-            "type": "chat",
-            "event_id": "chat_123",
-            "message": "help please",
-            "detected_at": 123.5,
-            "player": {"name": "Wendy", "userid": "KU_abc", "ignored": "not copied"},
-            "source": {"offset": 10, "line": 4, "line_hash": "abc", "path": "/not/copied"},
-        }
+        raw_chat_line("[00:00:01]: [Say] (KU_abc) Wendy: help please", offset=10, detected_at=123.5)
     )
 
-    assert event.event_id == "chat_123"
-    assert event.correlation_id == "corr-chat_123"
+    assert event.event_id.startswith("chat_")
+    assert event.correlation_id == f"corr-{event.event_id}"
     assert event.type == CHAT_MESSAGE_EVENT
     assert event.created_at == 123.5
     assert event.player == "Wendy"
-    assert event.cursor == {"event_id": "chat_123", "offset": 10, "line": 4, "line_hash": "abc"}
+    assert event.cursor == {
+        "event_id": event.event_id,
+        "path": CHAT_LOG_PATH,
+        "offset": 10,
+        "next_offset": 56,
+        "line_hash": "hash-10",
+    }
     assert event.payload == {
         "message": "help please",
         "player": {"name": "Wendy", "userid": "KU_abc"},
-        "chat_event_id": "chat_123",
+        "chat_event_id": event.event_id,
     }
 
 
@@ -106,7 +127,7 @@ def test_chat_event_source_publishes_chat_agent_event_to_bus() -> None:
         state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(plugin,), state=state)
         websocket = FakeWebSocket(
-            [{"event_id": "chat_1", "message": "hello", "player": {"name": "Wilson"}, "detected_at": 1.0}]
+            [raw_chat_line("[00:00:01]: [Say] Wilson: hello", offset=10, detected_at=1.0)]
         )
         source = ChatEventSource(
             api_base_url="http://api.example.test:8765",
@@ -119,7 +140,7 @@ def test_chat_event_source_publishes_chat_agent_event_to_bus() -> None:
         await bus.start()
 
         async def stop_after_publish() -> None:
-            while not state.has_processed("chat_1"):
+            while not plugin.calls:
                 await asyncio.sleep(0.01)
             await source.stop()
 
@@ -129,10 +150,10 @@ def test_chat_event_source_publishes_chat_agent_event_to_bus() -> None:
 
     plugin, state, metrics = run(scenario())
 
-    assert [event.event_id for event, _context in plugin.calls] == ["chat_1"]
+    assert [event.payload["message"] for event, _context in plugin.calls] == ["hello"]
     assert plugin.calls[0][0].type == CHAT_MESSAGE_EVENT
     assert plugin.calls[0][0].payload["message"] == "hello"
-    assert state.get_cursor("chat-triggered") == "chat_1"
+    assert state.get_cursor("chat-triggered") == plugin.calls[0][0].event_id
     assert metrics["processed"] == 1
 
 
@@ -146,14 +167,15 @@ def test_chat_event_source_reconnects_and_suppresses_duplicates() -> None:
         plugin = RecordingPlugin()
         state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(plugin,), state=state)
+        duplicate = raw_chat_line("[00:00:01]: [Say] Wendy: seen", offset=10)
         first_socket = FakeWebSocket(
-            [{"event_id": "chat_duplicate", "message": "seen", "player": {"name": "Wendy"}}],
+            [duplicate],
             disconnect_when_empty=True,
         )
         second_socket = FakeWebSocket(
             [
-                {"event_id": "chat_duplicate", "message": "seen", "player": {"name": "Wendy"}},
-                {"event_id": "chat_new", "message": "new", "player": {"name": "Wendy"}},
+                duplicate,
+                raw_chat_line("[00:00:02]: [Say] Wendy: new", offset=55),
             ]
         )
         connector = FakeConnector([first_socket, ConnectionError("disconnect"), second_socket])
@@ -169,7 +191,7 @@ def test_chat_event_source_reconnects_and_suppresses_duplicates() -> None:
         await bus.start()
 
         async def stop_after_new_event() -> None:
-            while not state.has_processed("chat_new"):
+            while [event.payload["message"] for event, _context in plugin.calls] != ["seen", "new"]:
                 await asyncio.sleep(0.01)
             await source.stop()
 
@@ -180,9 +202,44 @@ def test_chat_event_source_reconnects_and_suppresses_duplicates() -> None:
     sleeps, urls, plugin, metrics = run(scenario())
 
     assert sleeps == [0.5, 1.0]
-    assert urls == ["wss://api.example.test/ws/chat"] * 3
-    assert [event.event_id for event, _context in plugin.calls] == ["chat_duplicate", "chat_new"]
+    assert urls == ["wss://api.example.test/server/stream/logs/chat"] * 3
+    assert [event.payload["message"] for event, _context in plugin.calls] == ["seen", "new"]
     assert metrics["duplicate_dropped"] == 0
+
+
+def test_chat_event_source_ignores_non_chat_raw_log_lines() -> None:
+    async def scenario() -> RecordingPlugin:
+        plugin = RecordingPlugin()
+        state = InMemoryAgentState()
+        bus = AgentEventBus(plugins=(plugin,), state=state)
+        websocket = FakeWebSocket(
+            [
+                raw_chat_line("[00:00:01]: Token retrieved from cluster", offset=10),
+                raw_chat_line("[00:00:02]: [Say] Wendy: actionable", offset=55),
+            ]
+        )
+        source = ChatEventSource(
+            api_base_url="http://api.example.test",
+            bus=bus,
+            state=state,
+            connector=FakeConnector([websocket]),
+            initial_backoff_seconds=0.01,
+            max_backoff_seconds=0.01,
+        )
+        await bus.start()
+
+        async def stop_after_publish() -> None:
+            while not plugin.calls:
+                await asyncio.sleep(0.01)
+            await source.stop()
+
+        await asyncio.gather(source.start(), stop_after_publish())
+        await bus.shutdown()
+        return plugin
+
+    plugin = run(scenario())
+
+    assert [event.payload["message"] for event, _context in plugin.calls] == ["actionable"]
 
 
 def test_chat_event_source_stop_closes_active_websocket() -> None:
@@ -219,11 +276,10 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
         bus = AgentEventBus(plugins=(plugin,), state=state)
         websocket = FakeWebSocket(
             [
-                {
-                    "event_id": "chat_log",
-                    "message": "token=abc123 path /home/agent/dst-say-pal/.env",
-                    "player": {"name": "Wendy"},
-                }
+                raw_chat_line(
+                    "[00:00:01]: [Say] Wendy: token=abc123 path /home/agent/dst-say-pal/.env",
+                    offset=10,
+                )
             ]
         )
         source = ChatEventSource(
@@ -237,7 +293,7 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
         await bus.start()
 
         async def stop_after_publish() -> None:
-            while not state.has_processed("chat_log"):
+            while not plugin.calls:
                 await asyncio.sleep(0.01)
             await source.stop()
 
@@ -249,7 +305,7 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
 
     published = [record for record in caplog.records if getattr(record, "agent_event", None) == "chat_event_published"]
     assert len(published) == 1
-    assert published[0].payload["event_id"] == "chat_log"
+    assert published[0].payload["event_id"].startswith("chat_")
     assert published[0].payload["event_type"] == CHAT_MESSAGE_EVENT
     assert published[0].payload["player"] == "Wendy"
     assert "token=abc123" not in caplog.text

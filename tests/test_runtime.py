@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-from dst_say_pal.runtime import DSTManager, DSTRuntime
+from dst_say_pal.runtime import DSTManager, DSTRuntime, ServerUnavailableError
 
 
 class FakeManager:
@@ -199,6 +199,158 @@ class FakeProcess:
 
     def poll(self) -> int | None:
         return self.returncode
+
+
+class RuntimeFakeManager:
+    cluster = "Cluster_1"
+    shard = "Master"
+    shard_log = "/tmp/server_log.txt"
+
+    def __init__(self) -> None:
+        self.proc: FakeProcess | None = None
+        self.running = False
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.tracked_commands: list[tuple[str, dict[str, object]]] = []
+
+    def start(self) -> None:
+        self.start_calls += 1
+        self.running = True
+        self.proc = FakeProcess()
+
+    def stop(self, grace_timeout: float = 300.0, kill_timeout: float = 30.0, save: bool = True) -> dict[str, object]:
+        self.stop_calls += 1
+        pid = self.proc.pid if self.proc else None
+        if self.proc:
+            self.proc.returncode = 0
+        self.running = False
+        return {
+            "was_running": pid is not None,
+            "pid": pid,
+            "save": save,
+            "grace_timeout": grace_timeout,
+            "kill_timeout": kill_timeout,
+            "graceful": True,
+            "terminated": False,
+            "killed": False,
+            "exit_code": 0,
+        }
+
+    def is_running(self) -> bool:
+        return self.running and self.proc is not None and self.proc.poll() is None
+
+    def cleanup_exited(self) -> None:
+        if self.proc is not None and self.proc.poll() is not None:
+            self.running = False
+
+    def terminate(self) -> None:
+        self.running = False
+        if self.proc:
+            self.proc.returncode = -signal.SIGTERM
+
+    def pump_pty(self, duration: float = 0.0) -> None:
+        return None
+
+    def _log_size(self) -> int:
+        return 0
+
+    def _read_log_since(self, offset: int) -> tuple[list[str], int]:
+        return [], offset
+
+    def _latest_session_id(self) -> None:
+        return None
+
+    def run_lua_with_marker(self, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
+        return {"accepted": True, "returned": True, "return_line": "__MCP_RETURN__|id|true|nil"}
+
+    def run_tracked_command(self, command_name: str, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
+        self.tracked_commands.append((command_name, {"lua_body": lua_body, "timeout": timeout}))
+        return {"completed": True, "command": command_name}
+
+
+def test_runtime_initial_desired_running_false_does_not_start_manager() -> None:
+    manager = RuntimeFakeManager()
+    runtime = DSTRuntime(manager, initial_desired_running=False)
+
+    runtime.start()
+    time.sleep(0.05)
+    runtime.stop()
+
+    assert manager.start_calls == 0
+    assert runtime.desired_running is False
+
+
+def test_start_dst_starts_once_and_is_idempotent() -> None:
+    manager = RuntimeFakeManager()
+    runtime = DSTRuntime(manager, initial_desired_running=False)
+
+    first = runtime.start_dst()
+    second = runtime.start_dst()
+
+    assert first["start_requested"] is True
+    assert first["running"] is True
+    assert first["desired_running"] is True
+    assert first["lifecycle_state"] == "starting"
+    assert first["pid"] == 12345
+    assert second["start_requested"] is False
+    assert second["running"] is True
+    assert manager.start_calls == 1
+
+
+def test_stop_dst_then_start_dst_allows_restart() -> None:
+    manager = RuntimeFakeManager()
+    runtime = DSTRuntime(manager, initial_desired_running=False)
+    runtime.start_dst()
+    runtime.lifecycle_state = "ready"
+
+    stop_result = runtime.stop_dst(grace_timeout=0.01, kill_timeout=0.01)
+    start_result = runtime.start_dst()
+
+    assert stop_result["running"] is False
+    assert stop_result["desired_running"] is False
+    assert stop_result["lifecycle_state"] == "stopped"
+    assert start_result["start_requested"] is True
+    assert start_result["running"] is True
+    assert start_result["desired_running"] is True
+    assert manager.start_calls == 2
+
+
+def test_stopped_online_commands_raise_server_unavailable_without_starting() -> None:
+    manager = RuntimeFakeManager()
+    runtime = DSTRuntime(manager, initial_desired_running=False)
+
+    for command, params in [("announce", {"message": "hello"}), ("save", {})]:
+        try:
+            runtime.run_console_command(command, params)
+        except ServerUnavailableError as exc:
+            assert exc.error_type == "server_unavailable"
+            assert exc.command == command
+            assert exc.lifecycle_state == "stopped"
+            assert exc.desired_running is False
+        else:
+            raise AssertionError(f"{command} should have raised ServerUnavailableError")
+
+    assert manager.start_calls == 0
+    assert manager.tracked_commands == []
+
+
+def test_start_job_executes_through_worker() -> None:
+    manager = RuntimeFakeManager()
+    runtime = DSTRuntime(manager, initial_desired_running=False, queued_job_interval=0)
+    queued = runtime.enqueue("start", {})
+    job = runtime.jobs[queued["job_id"]]
+
+    worker = threading.Thread(target=runtime._work_jobs)
+    worker.start()
+    runtime.job_queue.join()
+    runtime.stop_event.set()
+    worker.join(timeout=1)
+
+    assert job.status == "completed"
+    assert job.result is not None
+    assert job.result["start_requested"] is True
+    assert job.result["running"] is True
+    assert manager.start_calls == 1
 
 
 class HangingShutdownManager(DSTManager):

@@ -29,6 +29,7 @@ from dst_say_pal.control_client import ControlClientError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CHAT_LOG_PATH = "/tmp/server_chat_log.txt"
 
 
 class FakeTrigger:
@@ -128,6 +129,9 @@ class FakeExecutorControlClient:
     def status(self) -> dict[str, object]:
         return self._response("status")
 
+    def start(self) -> dict[str, object]:
+        return self._response("start")
+
     def announce(
         self,
         message: str,
@@ -176,6 +180,26 @@ class FakeObservationProvider:
         )
 
 
+def raw_chat_line(
+    line: str,
+    *,
+    offset: int,
+    detected_at: float = 1.0,
+    path: str = CHAT_LOG_PATH,
+) -> dict[str, object]:
+    encoded = line.encode("utf-8")
+    return {
+        "type": "log_line",
+        "source": "server_chat_log",
+        "path": path,
+        "offset": offset,
+        "next_offset": offset + len(encoded) + 1,
+        "line": line,
+        "line_hash": f"hash-{offset}",
+        "detected_at": detected_at,
+    }
+
+
 def test_chat_and_periodic_events_have_stable_ids_and_correlation_ids() -> None:
     first_chat = ChatTriggeredEvent.create(player="Wendy", message="help", detected_at=1.0)
     second_chat = ChatTriggeredEvent.create(player="Wendy", message="help", detected_at=2.0)
@@ -196,47 +220,44 @@ def test_chat_and_periodic_events_have_stable_ids_and_correlation_ids() -> None:
 
 
 def test_chat_websocket_url_uses_api_authority_and_fixed_chat_path() -> None:
-    assert chat_websocket_url("http://127.0.0.1:8765") == "ws://127.0.0.1:8765/ws/chat"
-    assert chat_websocket_url("https://api.example.test/root?ignored=true") == "wss://api.example.test/ws/chat"
+    assert chat_websocket_url("http://127.0.0.1:8765") == "ws://127.0.0.1:8765/server/stream/logs/chat"
+    assert (
+        chat_websocket_url("https://api.example.test/root?ignored=true")
+        == "wss://api.example.test/server/stream/logs/chat"
+    )
 
 
 def test_chat_websocket_message_converts_nested_player_and_event_id() -> None:
     event = chat_event_from_websocket_message(
-        {
-            "type": "chat",
-            "event_id": "chat_123",
-            "message": "help please",
-            "detected_at": 123.5,
-            "player": {"name": "Wendy", "userid": "KU_abc"},
-            "source": {"path": "/redacted/by/context", "offset": 10, "line_hash": "abc"},
-        }
+        raw_chat_line("[00:00:01]: [Say] (KU_abc) Wendy: help please", offset=10, detected_at=123.5)
     )
 
-    assert event.event_id == "chat_123"
-    assert event.correlation_id == "corr-chat_123"
+    assert event.event_id.startswith("chat_")
+    assert event.correlation_id == f"corr-{event.event_id}"
     assert event.player == "Wendy"
     assert event.message == "help please"
     assert event.detected_at == 123.5
 
 
-def test_chat_websocket_message_uses_stable_fallback_id_without_event_id() -> None:
-    raw_payload = {"message": "hello", "player": {"userid": "KU_only"}}
+def test_chat_websocket_message_uses_stable_id_from_raw_log_cursor() -> None:
+    raw_payload = raw_chat_line("[00:00:01]: [Say] (KU_only) : hello", offset=22)
     first = chat_event_from_websocket_message(json.dumps(raw_payload))
     second = chat_event_from_websocket_message(json.dumps(raw_payload))
 
     assert first.event_id == second.event_id
-    assert first.event_id.startswith("chat-")
+    assert first.event_id.startswith("chat_")
     assert first.player == "KU_only"
 
 
 def test_chat_trigger_suppresses_processed_ids_before_emit() -> None:
     async def run() -> tuple[list[ChatTriggeredEvent], FakeConnector]:
         state = InMemoryAgentState()
-        state.mark_processed("chat_seen")
+        seen = chat_event_from_websocket_message(raw_chat_line("[00:00:01]: [Say] Wendy: duplicate", offset=10))
+        state.mark_processed(seen.event_id)
         websocket = FakeWebSocket(
             [
-                {"event_id": "chat_seen", "message": "duplicate", "player": {"name": "Wendy"}, "detected_at": 1.0},
-                {"event_id": "chat_new", "message": "new", "player": {"name": "Wilson"}, "detected_at": 2.0},
+                raw_chat_line("[00:00:01]: [Say] Wendy: duplicate", offset=10, detected_at=1.0),
+                raw_chat_line("[00:00:02]: [Say] Wilson: new", offset=55, detected_at=2.0),
             ]
         )
         connector = FakeConnector([websocket])
@@ -259,8 +280,38 @@ def test_chat_trigger_suppresses_processed_ids_before_emit() -> None:
 
     emitted, connector = asyncio.run(run())
 
-    assert connector.urls == ["ws://api.example.test:8765/ws/chat"]
-    assert [event.event_id for event in emitted] == ["chat_new"]
+    assert connector.urls == ["ws://api.example.test:8765/server/stream/logs/chat"]
+    assert [event.message for event in emitted] == ["new"]
+    assert [event.player for event in emitted] == ["Wilson"]
+
+
+def test_chat_trigger_ignores_non_chat_raw_log_lines() -> None:
+    async def run() -> list[ChatTriggeredEvent]:
+        websocket = FakeWebSocket(
+            [
+                raw_chat_line("[00:00:01]: Registering master server", offset=10, detected_at=1.0),
+                raw_chat_line("[00:00:02]: [Say] Wendy: hello", offset=55, detected_at=2.0),
+            ]
+        )
+        trigger = ChatTrigger(
+            api_base_url="http://api.example.test",
+            state=InMemoryAgentState(),
+            connector=FakeConnector([websocket]),
+            initial_backoff_seconds=0.01,
+            max_backoff_seconds=0.01,
+        )
+        emitted: list[ChatTriggeredEvent] = []
+
+        async def emit(event: ChatTriggeredEvent) -> None:
+            emitted.append(event)
+            await trigger.stop()
+
+        await trigger.start(emit)
+        return emitted
+
+    emitted = asyncio.run(run())
+
+    assert [(event.player, event.message) for event in emitted] == [("Wendy", "hello")]
 
 
 def test_chat_trigger_reconnects_with_bounded_backoff() -> None:
@@ -274,7 +325,7 @@ def test_chat_trigger_reconnects_with_bounded_backoff() -> None:
             [
                 ConnectionError("first"),
                 ConnectionError("second"),
-                FakeWebSocket([{"event_id": "chat_after_reconnect", "message": "hi", "player": {"name": "Wendy"}}]),
+                FakeWebSocket([raw_chat_line("[00:00:01]: [Say] Wendy: hi", offset=10)]),
             ]
         )
         state = InMemoryAgentState()
@@ -299,8 +350,8 @@ def test_chat_trigger_reconnects_with_bounded_backoff() -> None:
     sleeps, urls, emitted = asyncio.run(run())
 
     assert sleeps == [0.5, 1.0]
-    assert urls == ["wss://api.example.test/ws/chat"] * 3
-    assert [event.event_id for event in emitted] == ["chat_after_reconnect"]
+    assert urls == ["wss://api.example.test/server/stream/logs/chat"] * 3
+    assert [event.message for event in emitted] == ["hi"]
 
 
 def test_chat_trigger_shutdown_closes_active_websocket() -> None:
@@ -539,6 +590,26 @@ def test_policy_denies_action_outside_allowlist_without_calling_executor() -> No
     assert result["status"] == "denied"
     assert result["policy"]["reason"] == "action_not_allowlisted"
     assert result["policy"]["risk_level"] == "high"
+    assert executor.calls == []
+
+
+def test_policy_denies_dst_start_when_mutating_actions_are_disabled() -> None:
+    event = ChatTriggeredEvent.create(player="Wilson", message="start server")
+    provider = FakeDecisionProvider([{"action": {"name": "dst_start", "arguments": {}}}])
+    executor = FakeMCPActionExecutor()
+    policy = AgentPolicy(AgentPolicyConfig(dry_run=False, mutating_actions_disabled=True))
+
+    result = run_once(
+        event,
+        decision_provider=provider,
+        executor=executor,
+        policy=policy,
+        state=InMemoryAgentState(),
+    )
+
+    assert result["status"] == "denied"
+    assert result["policy"]["reason"] == "mutating_actions_disabled"
+    assert result["policy"]["risk_level"] == "medium"
     assert executor.calls == []
 
 
@@ -1135,6 +1206,7 @@ def test_audit_records_and_structured_logs_redact_sensitive_values(caplog) -> No
     ("action_name", "arguments", "expected_call"),
     [
         ("dst_status", {}, ("status", (), {})),
+        ("dst_start", {}, ("start", (), {})),
         (
             "dst_announce",
             {"message": "hello", "interval": 3.0, "category": "system", "timeout": 5.0},
@@ -1179,6 +1251,7 @@ def test_control_client_action_executor_maps_approved_actions_to_control_client_
     [
         ("dst_unknown", {}, "action_name", "unknown_action"),
         ("dst_status", {"unexpected": True}, "unexpected", "unexpected_argument"),
+        ("dst_start", {"unexpected": True}, "unexpected", "unexpected_argument"),
         ("dst_announce", {"message": "   "}, "message", "blank_message"),
         ("dst_announce", {"message": "hello", "category": "bad/category"}, "category", "invalid_category"),
         ("dst_save", {"timeout": 0}, "timeout", "invalid_value"),
@@ -1310,7 +1383,7 @@ def test_runner_main_defaults_to_long_running_mode_and_outputs_safe_config(capsy
     assert result["trigger_count"] == 1
     assert result["config"]["api_base_url"] == "http://127.0.0.1:8765"
     assert result["config"]["dry_run"] is True
-    assert result["config"]["action_allowlist"] == ["dst_announce", "dst_status"]
+    assert result["config"]["action_allowlist"] == ["dst_announce", "dst_start", "dst_status"]
     assert result["config"]["ignored_players"] == []
     assert result["config"]["sensitive_action_policy"] == []
 

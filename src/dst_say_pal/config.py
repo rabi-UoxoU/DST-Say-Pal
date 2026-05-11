@@ -20,6 +20,7 @@ _ENV_TO_FIELD = {
     f"{ENV_PREFIX}HOST": "host",
     f"{ENV_PREFIX}PORT": "port",
     f"{ENV_PREFIX}USE_CONSOLE_FLAG": "use_console_flag",
+    f"{ENV_PREFIX}AUTO_START_SERVER": "auto_start_server",
 }
 
 
@@ -32,6 +33,7 @@ class DSTApiConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     use_console_flag: bool = True
+    auto_start_server: bool = True
 
     def resolved(self) -> "DSTApiConfig":
         return replace(
@@ -77,6 +79,8 @@ def _coerce_config(data: dict[str, Any]) -> DSTApiConfig:
         coerced["port"] = _coerce_port(coerced["port"])
     if "use_console_flag" in coerced:
         coerced["use_console_flag"] = _coerce_bool(coerced["use_console_flag"], "use_console_flag")
+    if "auto_start_server" in coerced:
+        coerced["auto_start_server"] = _coerce_bool(coerced["auto_start_server"], "auto_start_server")
 
     return DSTApiConfig(**coerced)
 

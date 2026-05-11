@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, fields, replace
 from http import HTTPStatus
 import logging
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
-from dst_say_pal.chat_stream import ChatEventHub, ChatLogTailer, ChatMessageParser
-from dst_say_pal.config import DSTApiConfig
-from dst_say_pal.runtime import DSTManager, DSTRuntime
+from dst_say_pal.config import DSTApiConfig, load_config
+from dst_say_pal.log_stream import RawLogEventHub, RawLogReadResponse, RawLogSource, RawLogTailer, read_raw_log
+from dst_say_pal.runtime import DSTManager, DSTRuntime, ServerUnavailableError
 
 from .schemas import (
     AnnounceRequest,
@@ -27,7 +30,24 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 
-def create_app(config: DSTApiConfig) -> FastAPI:
+@dataclass
+class APIConfigRuntime:
+    config_path: Path | None
+    overrides: dict[str, Any]
+    effective: DSTApiConfig
+
+
+API_RESTART_FIELDS = {"host", "port"}
+SERVER_RESTART_FIELDS = {"install_dir", "klei_dir", "cluster", "shard", "use_console_flag"}
+RUNTIME_APPLIED_FIELDS = {"auto_start_server"}
+
+
+def create_app(
+    config: DSTApiConfig,
+    *,
+    config_path: Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> FastAPI:
     manager = DSTManager(
         install_dir=config.install_dir,
         klei_dir=config.klei_dir,
@@ -35,51 +55,174 @@ def create_app(config: DSTApiConfig) -> FastAPI:
         shard=config.shard,
         use_console_flag=config.use_console_flag,
     )
-    runtime = DSTRuntime(manager)
-    chat_hub = ChatEventHub()
-    chat_tailer = ChatLogTailer(manager.shard_chat_log, ChatMessageParser(), chat_hub)
+    runtime = DSTRuntime(manager, initial_desired_running=config.auto_start_server)
+    raw_log_hub = RawLogEventHub()
+    raw_log_tailers = (
+        RawLogTailer(manager.shard_log, "server_log", raw_log_hub),
+        RawLogTailer(manager.shard_chat_log, "server_chat_log", raw_log_hub),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         runtime.start()
-        await chat_tailer.start()
+        for tailer in raw_log_tailers:
+            await tailer.start()
         try:
             yield
         finally:
-            await chat_tailer.stop()
-            for subscriber in chat_hub.subscribers:
-                chat_hub.unregister(subscriber)
+            for tailer in raw_log_tailers:
+                await tailer.stop()
+            for subscriber in raw_log_hub.subscribers:
+                raw_log_hub.unregister(subscriber)
             runtime.stop()
 
     app = FastAPI(title="dst-say-pal API", lifespan=lifespan)
     app.state.runtime = runtime
-    app.state.chat_hub = chat_hub
-    app.state.chat_tailer = chat_tailer
+    app.state.raw_log_hub = raw_log_hub
+    app.state.raw_log_tailers = raw_log_tailers
+    app.state.config_runtime = APIConfigRuntime(
+        config_path=config_path,
+        overrides=dict(overrides or {}),
+        effective=config,
+    )
 
-    @app.get("/health")
+    @app.exception_handler(ServerUnavailableError)
+    async def server_unavailable_handler(_request: Request, exc: ServerUnavailableError) -> JSONResponse:
+        return JSONResponse(
+            status_code=HTTPStatus.CONFLICT,
+            content={
+                "detail": {
+                    "error": exc.error_type,
+                    "message": str(exc),
+                    "status": runtime.status(),
+                }
+            },
+        )
+
+    @app.get("/admin/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "status": runtime.status()}
 
-    @app.get("/status")
+    @app.post("/admin/reload")
+    def reload_config() -> dict[str, Any]:
+        config_runtime: APIConfigRuntime = app.state.config_runtime
+        previous = config_runtime.effective
+        try:
+            loaded = load_config(config_runtime.config_path, config_runtime.overrides)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+                detail={"error": "invalid_config", "message": str(exc)},
+            ) from exc
+
+        applied: dict[str, dict[str, Any]] = {}
+        requires_restart: dict[str, dict[str, Any]] = {}
+        requires_server_restart: dict[str, dict[str, Any]] = {}
+        updates: dict[str, Any] = {}
+        requires_start = False
+
+        for field in fields(DSTApiConfig):
+            field_name = field.name
+            previous_value = getattr(previous, field_name)
+            loaded_value = getattr(loaded, field_name)
+            if previous_value == loaded_value:
+                continue
+
+            change = {
+                "previous": _serialize_config_value(previous_value),
+                "requested": _serialize_config_value(loaded_value),
+            }
+            if field_name in RUNTIME_APPLIED_FIELDS:
+                updates[field_name] = loaded_value
+                applied[field_name] = {
+                    **change,
+                    "current": _serialize_config_value(loaded_value),
+                }
+                if field_name == "auto_start_server":
+                    requires_start = _apply_auto_start_reload(runtime, previous_value, loaded_value)
+            elif field_name in API_RESTART_FIELDS:
+                requires_restart[field_name] = {
+                    **change,
+                    "current": _serialize_config_value(previous_value),
+                }
+            elif field_name in SERVER_RESTART_FIELDS:
+                requires_server_restart[field_name] = {
+                    **change,
+                    "current": _serialize_config_value(previous_value),
+                }
+
+        if updates:
+            config_runtime.effective = replace(previous, **updates)
+
+        return {
+            "status": "ok",
+            "result": "reloaded",
+            "applied": applied,
+            "requires_restart": requires_restart,
+            "requires_server_restart": requires_server_restart,
+            "requires_start": requires_start,
+            "effective": _serialize_config(config_runtime.effective),
+            "server_status": runtime.status(),
+        }
+
+    @app.get("/server/status")
     def status() -> dict[str, Any]:
         return runtime.status()
 
-    @app.websocket("/ws/chat")
-    async def websocket_chat(websocket: WebSocket) -> None:
-        await _stream_chat_websocket(websocket, chat_hub)
-
-    @app.get("/jobs/{job_id}")
+    @app.get("/server/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
         job = runtime.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail={"error": "not found"})
         return job
 
-    @app.post("/queue/clear")
+    @app.post("/server/jobs/clear")
     def clear_queue() -> dict[str, Any]:
         return runtime.clear_queue()
 
+    @app.get("/server/logs/server")
+    def read_server_log(
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=200, ge=0),
+    ) -> RawLogReadResponse:
+        return read_raw_log(manager.shard_log, "server_log", offset=offset, limit=limit)
+
+    @app.get("/server/logs/chat")
+    def read_chat_log(
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=200, ge=0),
+    ) -> RawLogReadResponse:
+        return read_raw_log(manager.shard_chat_log, "server_chat_log", offset=offset, limit=limit)
+
+    @app.websocket("/server/stream/logs/server")
+    async def stream_server_log(websocket: WebSocket, offset: int | None = Query(default=None, ge=0)) -> None:
+        await _stream_raw_log_websocket(
+            websocket,
+            raw_log_hub,
+            manager.shard_log,
+            "server_log",
+            offset=offset,
+        )
+
+    @app.websocket("/server/stream/logs/chat")
+    async def stream_chat_log(websocket: WebSocket, offset: int | None = Query(default=None, ge=0)) -> None:
+        await _stream_raw_log_websocket(
+            websocket,
+            raw_log_hub,
+            manager.shard_chat_log,
+            "server_chat_log",
+            offset=offset,
+        )
+
+    def require_server_available_for_command(command: str) -> None:
+        status_snapshot = runtime.status()
+        desired_running = bool(status_snapshot.get("desired_running", True))
+        lifecycle_state = str(status_snapshot.get("lifecycle_state", "unknown"))
+        if not desired_running or lifecycle_state not in {"starting", "restarting", "ready"}:
+            raise ServerUnavailableError(command, lifecycle_state, desired_running)
+
     def execute_or_queue(response: Response, command: str, params: dict[str, Any]) -> dict[str, Any]:
+        require_server_available_for_command(command)
         if not runtime.can_execute_now(command):
             response.status_code = HTTPStatus.ACCEPTED
             return runtime.enqueue(command, params)
@@ -99,7 +242,14 @@ def create_app(config: DSTApiConfig) -> FastAPI:
             response.status_code = HTTPStatus.ACCEPTED
         return result
 
-    @app.post("/stop")
+    @app.post("/server/start")
+    def start_dst(response: Response) -> dict[str, Any]:
+        if not runtime.can_execute_now("start"):
+            response.status_code = HTTPStatus.ACCEPTED
+            return runtime.enqueue("start", {})
+        return runtime.start_dst()
+
+    @app.post("/server/stop")
     def stop_dst(response: Response, request: StopRequest | None = None) -> dict[str, Any]:
         body = request or StopRequest()
         params = {
@@ -112,10 +262,11 @@ def create_app(config: DSTApiConfig) -> FastAPI:
             return runtime.enqueue("stop", params)
         return runtime.stop_dst(**params)
 
-    @app.post("/regenerate-world")
+    @app.post("/server/regenerate-world")
     def regenerate_world(response: Response, request: RegenerateWorldRequest | None = None) -> dict[str, Any]:
         body = request or RegenerateWorldRequest()
         params = {"timeout": body.timeout}
+        require_server_available_for_command("regenerate-world")
         if not runtime.can_execute_now("regenerate-world"):
             response.status_code = HTTPStatus.ACCEPTED
             return runtime.enqueue("regenerate-world", params)
@@ -130,54 +281,109 @@ def create_app(config: DSTApiConfig) -> FastAPI:
             response.status_code = HTTPStatus.ACCEPTED
         return result
 
-    @app.post("/announce")
+    @app.post("/server/announce")
     def announce(response: Response, request: AnnounceRequest) -> dict[str, Any]:
         return execute_or_queue(response, "announce", request.model_dump())
 
-    @app.post("/save")
+    @app.post("/server/save")
     def save(response: Response, request: CommandTimeoutRequest | None = None) -> dict[str, Any]:
         body = request or CommandTimeoutRequest()
         return execute_or_queue(response, "save", {"timeout": body.timeout})
 
-    @app.post("/rollback")
+    @app.post("/server/rollback")
     def rollback(response: Response, request: RollbackRequest | None = None) -> dict[str, Any]:
         body = request or RollbackRequest()
         return execute_or_queue(response, "rollback", {"days": body.days, "timeout": body.timeout})
 
-    @app.post("/reset")
+    @app.post("/server/reset")
     def reset(response: Response, request: CommandTimeoutRequest | None = None) -> dict[str, Any]:
         body = request or CommandTimeoutRequest(timeout=180.0)
         return execute_or_queue(response, "reset", {"timeout": body.timeout})
 
-    @app.post("/skip")
+    @app.post("/server/skip")
     def skip(response: Response, request: SkipRequest | None = None) -> dict[str, Any]:
         body = request or SkipRequest()
         return execute_or_queue(response, "skip", {"days": body.days, "timeout": body.timeout})
 
-    @app.post("/players/gather")
+    @app.post("/server/players/gather")
     def gather_players(response: Response, request: CommandTimeoutRequest | None = None) -> dict[str, Any]:
         body = request or CommandTimeoutRequest(timeout=15.0)
         return execute_or_queue(response, "gather-players", {"timeout": body.timeout})
 
-    @app.post("/prefabs/count")
+    @app.post("/server/prefabs/count")
     def count_prefabs(response: Response, request: CountPrefabRequest) -> dict[str, Any]:
         return execute_or_queue(response, "count-prefabs", request.model_dump())
 
-    @app.post("/tags/count")
+    @app.post("/server/tags/count")
     def count_tagged(response: Response, request: CountTagRequest) -> dict[str, Any]:
         return execute_or_queue(response, "count-tagged", request.model_dump())
 
     return app
 
 
-async def _stream_chat_websocket(websocket: WebSocket, chat_hub: ChatEventHub) -> None:
+def _serialize_config(config: DSTApiConfig) -> dict[str, Any]:
+    return {field.name: _serialize_config_value(getattr(config, field.name)) for field in fields(DSTApiConfig)}
+
+
+def _serialize_config_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _apply_auto_start_reload(runtime: DSTRuntime, previous: bool, loaded: bool) -> bool:
+    if previous == loaded:
+        return False
+
+    status_snapshot = runtime.status()
+    running = bool(status_snapshot.get("running", False))
+
+    if loaded is False:
+        runtime.desired_running = False
+        return False
+
+    if running:
+        runtime.desired_running = True
+        return False
+
+    return True
+
+
+async def _stream_raw_log_websocket(
+    websocket: WebSocket,
+    raw_log_hub: RawLogEventHub,
+    log_path: Path,
+    source: RawLogSource,
+    *,
+    offset: int | None = None,
+) -> None:
     await websocket.accept()
-    subscriber = chat_hub.register()
+    start_offset = _current_file_size(log_path) if offset is None else offset
+    subscriber = raw_log_hub.register(sources=(source,))
+    last_sent_next_offset = -1
+
+    async def send_backlog() -> None:
+        nonlocal last_sent_next_offset
+        next_offset = start_offset
+        while True:
+            response = read_raw_log(log_path, source, offset=next_offset, limit=1000)
+            for line in response.lines:
+                await websocket.send_json(line.model_dump(mode="json"))
+                last_sent_next_offset = line.next_offset
+            if not response.lines or response.next_offset == next_offset:
+                last_sent_next_offset = max(last_sent_next_offset, response.next_offset)
+                return
+            next_offset = response.next_offset
 
     async def send_events() -> None:
+        nonlocal last_sent_next_offset
+        await send_backlog()
         while subscriber.active:
-            event = await subscriber.queue.get()
-            await websocket.send_json(event.model_dump(mode="json"))
+            line = await subscriber.queue.get()
+            if line.next_offset <= last_sent_next_offset:
+                continue
+            await websocket.send_json(line.model_dump(mode="json"))
+            last_sent_next_offset = line.next_offset
 
     async def ignore_client_messages() -> None:
         while True:
@@ -194,10 +400,10 @@ async def _stream_chat_websocket(websocket: WebSocket, chat_hub: ChatEventHub) -
             try:
                 task.result()
             except WebSocketDisconnect:
-                logger.debug("WebSocket chat client disconnected for subscriber %s", subscriber.subscriber_id)
+                logger.debug("Raw log WebSocket client disconnected for subscriber %s", subscriber.subscriber_id)
             except Exception as exc:
                 logger.warning(
-                    "WebSocket chat stream failed for subscriber %s: %s",
+                    "Raw log WebSocket stream failed for subscriber %s: %s",
                     subscriber.subscriber_id,
                     exc,
                 )
@@ -206,7 +412,7 @@ async def _stream_chat_websocket(websocket: WebSocket, chat_hub: ChatEventHub) -
             with suppress(asyncio.CancelledError):
                 await task
     finally:
-        chat_hub.unregister(subscriber)
+        raw_log_hub.unregister(subscriber)
         for task in (sender, receiver):
             if not task.done():
                 task.cancel()
@@ -214,3 +420,10 @@ async def _stream_chat_websocket(websocket: WebSocket, chat_hub: ChatEventHub) -
                     await task
         with suppress(Exception):
             await websocket.close()
+
+
+def _current_file_size(path: str | Path) -> int:
+    try:
+        return Path(path).stat().st_size
+    except FileNotFoundError:
+        return 0

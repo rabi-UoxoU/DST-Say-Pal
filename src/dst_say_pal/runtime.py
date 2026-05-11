@@ -463,8 +463,27 @@ class CommandJob:
         }
 
 
+class ServerUnavailableError(RuntimeError):
+    error_type = "server_unavailable"
+
+    def __init__(self, command: str, lifecycle_state: str, desired_running: bool) -> None:
+        self.command = command
+        self.lifecycle_state = lifecycle_state
+        self.desired_running = desired_running
+        super().__init__(
+            f"DST server is not available for command {command!r}; "
+            f"lifecycle_state={lifecycle_state!r}, desired_running={desired_running!r}"
+        )
+
+
 class DSTRuntime:
-    def __init__(self, manager: DSTManager, restart_delay: float = 5.0, queued_job_interval: float = 1.0) -> None:
+    def __init__(
+        self,
+        manager: DSTManager,
+        restart_delay: float = 5.0,
+        queued_job_interval: float = 1.0,
+        initial_desired_running: bool = True,
+    ) -> None:
         self.manager = manager
         self.restart_delay = restart_delay
         self.queued_job_interval = queued_job_interval
@@ -475,7 +494,7 @@ class DSTRuntime:
         self.worker_thread = threading.Thread(target=self._work_jobs, name="dst-command-worker", daemon=True)
         self.last_error: str | None = None
         self.started_at: float | None = None
-        self.desired_running = True
+        self.desired_running = initial_desired_running
         self.lifecycle_state = "stopped"
         self.ready_session: str | None = None
         self.log_cursor = 0
@@ -540,10 +559,55 @@ class DSTRuntime:
             self.manager.start()
             self.started_at = time.time()
 
+    def start_dst(self) -> dict[str, Any]:
+        start_requested = False
+        with self.command_lock:
+            self.desired_running = True
+            if self.manager.is_running():
+                if self.lifecycle_state == "stopped":
+                    self.lifecycle_state = "starting"
+                return self._start_response(start_requested=False)
+
+            if self.lifecycle_state in {"starting", "restarting"}:
+                return self._start_response(start_requested=False)
+
+            with self.lifecycle_lock:
+                if self.manager.is_running():
+                    return self._start_response(start_requested=False)
+                self.manager.cleanup_exited()
+                self.log_cursor = self.manager._log_size()
+                self.lifecycle_state = "starting"
+                self.ready_session = None
+                self.manager.start()
+                self.started_at = time.time()
+                self.last_error = None
+                start_requested = True
+            result = self._start_response(start_requested=start_requested)
+            self._record_command("start", result)
+            return result
+
+    def _start_response(self, start_requested: bool) -> dict[str, Any]:
+        proc = self.manager.proc
+        return {
+            "start_requested": start_requested,
+            "running": self.manager.is_running(),
+            "desired_running": self.desired_running,
+            "lifecycle_state": self.lifecycle_state,
+            "pid": proc.pid if proc and proc.poll() is None else None,
+        }
+
+    def _require_server_available(self, command: str) -> None:
+        if command == "start":
+            return
+        if not self.desired_running or self.lifecycle_state not in {"starting", "restarting", "ready"}:
+            raise ServerUnavailableError(command, self.lifecycle_state, self.desired_running)
+        if self.lifecycle_state == "ready" and not self.manager.is_running():
+            raise ServerUnavailableError(command, self.lifecycle_state, self.desired_running)
+
     def wait_console_ready(self, timeout: float = 180.0) -> dict[str, Any]:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            self.ensure_online()
+            self._require_server_available("console-ready")
             if self.lifecycle_state == "ready":
                 break
             time.sleep(0.5)
@@ -567,7 +631,7 @@ class DSTRuntime:
 
     def regenerate_world(self, timeout: float = 360.0) -> dict[str, Any]:
         with self.command_lock:
-            self.ensure_online()
+            self._require_server_available("regenerate-world")
             ready_probe = self.wait_console_ready()
             self.lifecycle_state = "restarting"
             result = self.manager.regenerate_world(timeout=timeout)
@@ -611,6 +675,8 @@ class DSTRuntime:
                 return result
 
     def run_console_command(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
+        if command == "start":
+            return self.start_dst()
         if command not in COMMANDS:
             raise ValueError(f"unknown command: {command}")
         if command == "regenerate-world":
@@ -625,7 +691,7 @@ class DSTRuntime:
         metadata = COMMANDS[command]
         timeout = float(params.get("timeout", metadata.default_timeout))
         with self.command_lock:
-            self.ensure_online()
+            self._require_server_available(command)
             ready_probe = self.wait_console_ready()
             previous_state = self.lifecycle_state
             if metadata.completion_strategy == "world_reload":
@@ -654,9 +720,11 @@ class DSTRuntime:
             return result
 
     def can_execute_now(self, command: str) -> bool:
+        if command == "start":
+            return not self.command_lock.locked()
         if command == "stop" and self.lifecycle_state == "stopped":
             return not self.command_lock.locked()
-        if command == "regenerate-world" and self.lifecycle_state == "stopped":
+        if self.lifecycle_state == "stopped":
             return not self.command_lock.locked()
         return self.lifecycle_state == "ready" and not self.command_lock.locked()
 
@@ -764,7 +832,9 @@ class DSTRuntime:
                 job.status = "running"
                 job.started_at = time.time()
                 executed = True
-                if job.command == "stop":
+                if job.command == "start":
+                    job.result = self.start_dst()
+                elif job.command == "stop":
                     job.result = self.stop_dst(
                         grace_timeout=float(job.params.get("grace_timeout", 300)),
                         kill_timeout=float(job.params.get("kill_timeout", 30)),
@@ -788,9 +858,13 @@ class DSTRuntime:
 
     def _wait_until_job_can_run(self, job: CommandJob) -> None:
         while not self.stop_event.is_set():
+            if job.command == "start" and not self.command_lock.locked():
+                return
             if job.command == "stop" and self.lifecycle_state == "stopped":
                 return
-            if job.command == "regenerate-world" and self.lifecycle_state == "stopped":
+            if self.lifecycle_state == "stopped" and not self.command_lock.locked():
+                return
+            if not self.desired_running and not self.command_lock.locked():
                 return
             if self.lifecycle_state == "ready" and not self.command_lock.locked():
                 return

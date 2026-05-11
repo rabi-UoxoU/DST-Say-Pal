@@ -23,6 +23,7 @@ from dst_say_pal.mcp.server import MCPServerConfig, load_config, load_config_fro
 
 EXPECTED_DST_TOOL_NAMES = [
     "dst_status",
+    "dst_start",
     "dst_regenerate_world",
     "dst_announce",
     "dst_save",
@@ -146,15 +147,16 @@ def test_timeout_only_tool_input_schema_matches_contract(tool_name: str) -> None
     assert {"type": "null"} in properties["timeout"]["anyOf"]
 
 
-def test_dst_status_tool_input_schema_is_strict_empty_object() -> None:
+@pytest.mark.parametrize("tool_name", ["dst_status", "dst_start"])
+def test_empty_tool_input_schema_is_strict_empty_object(tool_name: str) -> None:
     server = mcp_server.create_server()
 
     tools = asyncio.run(server.list_tools())
-    dst_status_tool = next(tool for tool in tools if tool.name == "dst_status")
+    tool = next(tool for tool in tools if tool.name == tool_name)
 
-    assert dst_status_tool.inputSchema["type"] == "object"
-    assert dst_status_tool.inputSchema["properties"] == {}
-    assert dst_status_tool.inputSchema["additionalProperties"] is False
+    assert tool.inputSchema["type"] == "object"
+    assert tool.inputSchema["properties"] == {}
+    assert tool.inputSchema["additionalProperties"] is False
 
 
 def test_dst_announce_tool_input_schema_matches_contract() -> None:
@@ -216,6 +218,9 @@ class FakeControlClient:
     def status(self) -> dict[str, object]:
         return self._response("status")
 
+    def start(self) -> dict[str, object]:
+        return self._response("start")
+
     def regenerate_world(self, *, timeout: float) -> dict[str, object]:
         return self._response("regenerate_world", kwargs={"timeout": timeout})
 
@@ -244,6 +249,7 @@ class FakeControlClient:
     ("tool_name", "arguments", "expected_call"),
     [
         ("dst_status", {}, ("status", (), {})),
+        ("dst_start", {}, ("start", (), {})),
         ("dst_regenerate_world", {}, ("regenerate_world", (), {"timeout": 360.0})),
         ("dst_regenerate_world", {"timeout": 12.5}, ("regenerate_world", (), {"timeout": 12.5})),
         (
@@ -354,12 +360,13 @@ def test_tool_returns_internal_error_without_stack_trace_for_unexpected_exceptio
     assert "sensitive failure detail" not in repr(result)
 
 
-def test_tool_rejects_extra_arguments_before_calling_client() -> None:
+@pytest.mark.parametrize("tool_name", ["dst_status", "dst_start"])
+def test_empty_tool_rejects_extra_arguments_before_calling_client(tool_name: str) -> None:
     fake_client = FakeControlClient()
     server = mcp_server.create_server(client_factory=lambda: fake_client)
 
     with pytest.raises(ToolError):
-        asyncio.run(server.call_tool("dst_status", {"unexpected": True}))
+        asyncio.run(server.call_tool(tool_name, {"unexpected": True}))
 
     assert fake_client.calls == []
 
@@ -391,7 +398,7 @@ class FakeDSTHTTPAPIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.calls.append(("GET", self.path, None))
-        if self.path == "/status":
+        if self.path == "/server/status":
             self._send_json(200, {"running": True})
             return
         self._send_json(404, {"detail": "not found"})
@@ -402,7 +409,13 @@ class FakeDSTHTTPAPIHandler(BaseHTTPRequestHandler):
         payload = json.loads(raw_body) if raw_body else None
         self.calls.append(("POST", self.path, payload))
 
-        if self.path in {"/regenerate-world", "/announce", "/save", "/rollback"}:
+        if self.path in {
+            "/server/start",
+            "/server/regenerate-world",
+            "/server/announce",
+            "/server/save",
+            "/server/rollback",
+        }:
             self._send_json(202, {"queued": True, "path": self.path})
             return
         self._send_json(404, {"detail": "not found"})
@@ -440,24 +453,25 @@ def test_stdio_protocol_lists_and_calls_all_dst_tools_against_fake_http_api() ->
 
                     calls: list[tuple[str, dict[str, Any], int, dict[str, object]]] = [
                         ("dst_status", {}, 200, {"running": True}),
+                        ("dst_start", {}, 202, {"queued": True, "path": "/server/start"}),
                         (
                             "dst_regenerate_world",
                             {"timeout": 1.0},
                             202,
-                            {"queued": True, "path": "/regenerate-world"},
+                            {"queued": True, "path": "/server/regenerate-world"},
                         ),
                         (
                             "dst_announce",
                             {"message": "hello", "interval": 2.0, "category": "system", "timeout": 3.0},
                             202,
-                            {"queued": True, "path": "/announce"},
+                            {"queued": True, "path": "/server/announce"},
                         ),
-                        ("dst_save", {"timeout": 4.0}, 202, {"queued": True, "path": "/save"}),
+                        ("dst_save", {"timeout": 4.0}, 202, {"queued": True, "path": "/server/save"}),
                         (
                             "dst_rollback",
                             {"days": 2, "timeout": 5.0},
                             202,
-                            {"queued": True, "path": "/rollback"},
+                            {"queued": True, "path": "/server/rollback"},
                         ),
                     ]
 
@@ -477,11 +491,12 @@ def test_stdio_protocol_lists_and_calls_all_dst_tools_against_fake_http_api() ->
         server_thread.join(timeout=1)
 
     assert FakeDSTHTTPAPIHandler.calls == [
-        ("GET", "/status", None),
-        ("POST", "/regenerate-world", {"timeout": 1.0}),
-        ("POST", "/announce", {"message": "hello", "interval": 2.0, "category": "system", "timeout": 3.0}),
-        ("POST", "/save", {"timeout": 4.0}),
-        ("POST", "/rollback", {"days": 2, "timeout": 5.0}),
+        ("GET", "/server/status", None),
+        ("POST", "/server/start", {}),
+        ("POST", "/server/regenerate-world", {"timeout": 1.0}),
+        ("POST", "/server/announce", {"message": "hello", "interval": 2.0, "category": "system", "timeout": 3.0}),
+        ("POST", "/server/save", {"timeout": 4.0}),
+        ("POST", "/server/rollback", {"days": 2, "timeout": 5.0}),
     ]
 
 
