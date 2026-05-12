@@ -16,12 +16,24 @@ from dst_say_pal.log_stream import RawLogEventHub, RawLogLine
 
 
 class FakeManager:
-    def __init__(self, install_dir: Path, klei_dir: Path, cluster: str, shard: str, use_console_flag: bool) -> None:
+    def __init__(
+        self,
+        install_dir: Path,
+        klei_dir: Path,
+        cluster: str,
+        shard: str,
+        steam_dir: Path | None = None,
+        fix_server_workshop: bool = True,
+        setup_mods: bool = True,
+    ) -> None:
         self.install_dir = install_dir
         self.klei_dir = klei_dir
         self.cluster = cluster
         self.shard = shard
-        self.use_console_flag = use_console_flag
+        self.steam_dir = steam_dir
+        self.fix_server_workshop = fix_server_workshop
+        self.setup_mods_enabled = setup_mods
+        self.start_snapshots: list[dict[str, Any]] = []
 
     @property
     def shard_log(self) -> Path:
@@ -30,6 +42,20 @@ class FakeManager:
     @property
     def shard_chat_log(self) -> Path:
         return self.klei_dir / self.cluster / self.shard / "server_chat_log.txt"
+
+    def apply_runtime_config(self, *, fix_server_workshop: bool | None = None, setup_mods: bool | None = None) -> None:
+        if fix_server_workshop is not None:
+            self.fix_server_workshop = fix_server_workshop
+        if setup_mods is not None:
+            self.setup_mods_enabled = setup_mods
+
+    def start(self) -> None:
+        self.start_snapshots.append(
+            {
+                "fix_server_workshop": self.fix_server_workshop,
+                "setup_mods": self.setup_mods_enabled,
+            }
+        )
 
 
 class FakeRuntime:
@@ -100,6 +126,8 @@ class FakeRuntime:
     def start_dst(self) -> dict[str, Any]:
         start_requested = self.lifecycle_state == "stopped"
         self.desired_running = True
+        if start_requested:
+            self.manager.start()
         self.lifecycle_state = "starting" if start_requested else self.lifecycle_state
         return {
             "start_requested": start_requested,
@@ -153,8 +181,10 @@ def make_api_config(tmp_path: Path, *, auto_start_server: bool = True) -> DSTApi
         shard="Master",
         host="127.0.0.1",
         port=8765,
-        use_console_flag=True,
         auto_start_server=auto_start_server,
+        steam_dir=tmp_path / "steam",
+        fix_server_workshop=True,
+        setup_mods=True,
     )
 
 
@@ -166,8 +196,10 @@ def write_config(path: Path, config: DSTApiConfig, **updates: Any) -> None:
         "shard": config.shard,
         "host": config.host,
         "port": config.port,
-        "use_console_flag": config.use_console_flag,
         "auto_start_server": config.auto_start_server,
+        "steam_dir": str(config.steam_dir),
+        "fix_server_workshop": config.fix_server_workshop,
+        "setup_mods": config.setup_mods,
     }
     payload.update(updates)
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -314,7 +346,7 @@ def test_admin_reload_reports_server_restart_required_fields(tmp_path: Path, fak
         klei_dir=str(tmp_path / "klei_v2"),
         cluster="Cluster_2",
         shard="Caves",
-        use_console_flag=False,
+        steam_dir=str(tmp_path / "steam_v2"),
     )
     app = api_module.create_app(config, config_path=config_path, overrides={})
     runtime = FakeRuntime.instances[-1]
@@ -330,23 +362,77 @@ def test_admin_reload_reports_server_restart_required_fields(tmp_path: Path, fak
         "klei_dir",
         "cluster",
         "shard",
-        "use_console_flag",
+        "steam_dir",
     }
     assert body["requires_server_restart"]["cluster"] == {
         "previous": "Cluster_1",
         "requested": "Cluster_2",
         "current": "Cluster_1",
     }
-    assert body["requires_server_restart"]["use_console_flag"] == {
-        "previous": True,
-        "requested": False,
-        "current": True,
+    assert body["requires_server_restart"]["steam_dir"] == {
+        "previous": str((tmp_path / "steam").resolve()),
+        "requested": str((tmp_path / "steam_v2").resolve()),
+        "current": str((tmp_path / "steam").resolve()),
     }
     assert body["effective"]["cluster"] == "Cluster_1"
     assert body["effective"]["shard"] == "Master"
-    assert body["effective"]["use_console_flag"] is True
+    assert body["effective"]["steam_dir"] == str((tmp_path / "steam").resolve())
     assert app.state.config_runtime.effective.cluster == "Cluster_1"
     assert runtime.manager.cluster == "Cluster_1"
+
+
+def test_admin_reload_applies_runtime_maintenance_flags(tmp_path: Path, fake_runtime) -> None:
+    config = make_api_config(tmp_path)
+    config_path = tmp_path / "dst_api_config.json"
+    write_config(config_path, config, fix_server_workshop=False, setup_mods=False)
+    app = api_module.create_app(config, config_path=config_path, overrides={})
+
+    with TestClient(app) as client:
+        response = client.post("/admin/reload")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"]["fix_server_workshop"] == {
+        "previous": True,
+        "requested": False,
+        "current": False,
+    }
+    assert body["applied"]["setup_mods"] == {
+        "previous": True,
+        "requested": False,
+        "current": False,
+    }
+    assert body["requires_restart"] == {}
+    assert body["requires_server_restart"] == {}
+    assert body["effective"]["fix_server_workshop"] is False
+    assert body["effective"]["setup_mods"] is False
+    assert app.state.config_runtime.effective.fix_server_workshop is False
+    assert app.state.config_runtime.effective.setup_mods is False
+    runtime = FakeRuntime.instances[-1]
+    assert runtime.manager.fix_server_workshop is False
+    assert runtime.manager.setup_mods_enabled is False
+
+
+def test_admin_reload_runtime_maintenance_flags_affect_next_start(tmp_path: Path, fake_runtime) -> None:
+    config = make_api_config(tmp_path, auto_start_server=False)
+    config_path = tmp_path / "dst_api_config.json"
+    write_config(config_path, config, fix_server_workshop=False, setup_mods=False)
+    app = api_module.create_app(config, config_path=config_path, overrides={})
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+
+    with TestClient(app) as client:
+        reload_response = client.post("/admin/reload")
+        start_response = client.post("/server/start")
+
+    assert reload_response.status_code == 200
+    assert start_response.status_code == 200
+    assert runtime.manager.start_snapshots == [
+        {
+            "fix_server_workshop": False,
+            "setup_mods": False,
+        }
+    ]
 
 
 def test_server_status_returns_runtime_status_snapshot(tmp_path: Path, fake_runtime) -> None:
@@ -868,6 +954,261 @@ def test_server_command_does_not_enqueue_when_desired_running_is_false(
     assert all(job["command"] != "save" for job in runtime.jobs.values())
 
 
+def test_admin_update_server_runs_fixed_steamcmd_argv_when_stopped(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+    runtime.manager.install_dir.mkdir(parents=True)
+    steamcmd_path = tmp_path / "steam" / "steamcmd" / "steamcmd.sh"
+    steamcmd_path.parent.mkdir(parents=True)
+    steamcmd_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    steamcmd_path.chmod(0o755)
+    calls: list[dict[str, Any]] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> object:
+        calls.append({"args": args, "kwargs": kwargs})
+        return type("Completed", (), {"returncode": 0, "stdout": "update complete\n"})()
+
+    monkeypatch.setattr(api_module.subprocess, "run", fake_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 200
+    assert calls == [
+        {
+            "args": ([str(steamcmd_path), "+login", "anonymous", "+app_update", "343050", "+quit"],),
+            "kwargs": {
+                "cwd": steamcmd_path.parent,
+                "stdout": api_module.subprocess.PIPE,
+                "stderr": api_module.subprocess.STDOUT,
+                "text": True,
+                "timeout": api_module.UPDATE_SERVER_TIMEOUT_SECONDS,
+                "shell": False,
+            },
+        }
+    ]
+    body = response.json()
+    assert body["command_started"] is True
+    assert body["completed"] is True
+    assert body["exit_code"] == 0
+    assert body["app_id"] == "343050"
+    assert body["output_tail"] == "update complete"
+    assert body["lock_path"] == str(runtime.manager.install_dir / ".dst-say-pal-update.lock")
+    assert "DEBUG:    update complete\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["ready", "starting", "stopping", "restarting"])
+def test_admin_update_server_rejects_non_stopped_states_without_lock_or_subprocess(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    app = make_app(tmp_path)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = state
+
+    def fail_lock(_install_dir: Path) -> object:
+        raise AssertionError("lock should not be acquired")
+
+    def fail_run(*_args: Any, **_kwargs: Any) -> object:
+        raise AssertionError("subprocess should not be started")
+
+    monkeypatch.setattr(api_module, "acquire_update_server_lock", fail_lock)
+    monkeypatch.setattr(api_module.subprocess, "run", fail_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["error"] == "server_not_stopped"
+    assert detail["status"]["lifecycle_state"] == state
+
+
+@pytest.mark.parametrize(
+    ("make_file", "chmod", "message"),
+    [
+        (False, 0, "SteamCMD executable was not found."),
+        (True, 0o644, "SteamCMD executable is not executable."),
+    ],
+)
+def test_admin_update_server_rejects_missing_or_non_executable_steamcmd(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    make_file: bool,
+    chmod: int,
+    message: str,
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+    steamcmd_path = tmp_path / "steam" / "steamcmd" / "steamcmd.sh"
+    if make_file:
+        steamcmd_path.parent.mkdir(parents=True)
+        steamcmd_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        steamcmd_path.chmod(chmod)
+
+    def fail_lock(_install_dir: Path) -> object:
+        raise AssertionError("lock should not be acquired")
+
+    def fail_run(*_args: Any, **_kwargs: Any) -> object:
+        raise AssertionError("subprocess should not be started")
+
+    monkeypatch.setattr(api_module, "acquire_update_server_lock", fail_lock)
+    monkeypatch.setattr(api_module.subprocess, "run", fail_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail["error"] == "steamcmd_unavailable"
+    assert detail["message"] == message
+    assert detail["path"] == str(steamcmd_path)
+
+
+def test_admin_update_server_rejects_request_body_without_lock_or_subprocess(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+
+    def fail_lock(_install_dir: Path) -> object:
+        raise AssertionError("lock should not be acquired")
+
+    def fail_run(*_args: Any, **_kwargs: Any) -> object:
+        raise AssertionError("subprocess should not be started")
+
+    monkeypatch.setattr(api_module, "acquire_update_server_lock", fail_lock)
+    monkeypatch.setattr(api_module.subprocess, "run", fail_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server", json={"app_id": "343050", "command": "+quit"})
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "request_body_not_allowed"
+
+
+def test_admin_update_server_reports_nonzero_exit_with_output_tail(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+    runtime.manager.install_dir.mkdir(parents=True)
+    steamcmd_path = tmp_path / "steam" / "steamcmd" / "steamcmd.sh"
+    steamcmd_path.parent.mkdir(parents=True)
+    steamcmd_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    steamcmd_path.chmod(0o755)
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> object:
+        return type("Completed", (), {"returncode": 7, "stdout": "line 1\nline 2\n"})()
+
+    monkeypatch.setattr(api_module.subprocess, "run", fake_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail["error"] == "steamcmd_failed"
+    assert detail["command_started"] is True
+    assert detail["completed"] is True
+    assert detail["exit_code"] == 7
+    assert detail["app_id"] == "343050"
+    assert detail["output_tail"] == "line 1\nline 2"
+    assert "DEBUG:    line 1\nDEBUG:    line 2\n" in capsys.readouterr().out
+
+
+def test_admin_update_server_filters_progress_and_crops_output_tail(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+    runtime.manager.install_dir.mkdir(parents=True)
+    steamcmd_path = tmp_path / "steam" / "steamcmd" / "steamcmd.sh"
+    steamcmd_path.parent.mkdir(parents=True)
+    steamcmd_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    steamcmd_path.chmod(0o755)
+    monkeypatch.setattr(api_module, "UPDATE_SERVER_OUTPUT_TAIL_LINES", 3)
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> object:
+        return type(
+            "Completed",
+            (),
+            {
+                "returncode": 0,
+                "stdout": (
+                    "[  0%] Downloading update (0 of 36,457 KB)...\n"
+                    "one\n"
+                    " Update state (0x61) downloading, progress: 54.64 (378797691 / 693299872)\n"
+                    "two\n"
+                    "[100%] Download complete.\n"
+                    "Success! App '343050' fully installed.\n"
+                ),
+            },
+        )()
+
+    monkeypatch.setattr(api_module.subprocess, "run", fake_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 200
+    assert response.json()["output_tail"] == "two\n[100%] Download complete.\nSuccess! App '343050' fully installed."
+
+
+def test_admin_update_server_lock_conflict_does_not_start_subprocess(
+    tmp_path: Path,
+    fake_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = make_app(tmp_path, auto_start_server=False)
+    runtime = FakeRuntime.instances[-1]
+    runtime.lifecycle_state = "stopped"
+    steamcmd_path = tmp_path / "steam" / "steamcmd" / "steamcmd.sh"
+    steamcmd_path.parent.mkdir(parents=True)
+    steamcmd_path.write_text("#!/bin/sh\n", encoding="utf-8")
+    steamcmd_path.chmod(0o755)
+    lock_path = runtime.manager.install_dir / ".dst-say-pal-update.lock"
+
+    def fail_lock(_install_dir: Path) -> object:
+        raise api_module.UpdateServerLockError(lock_path=lock_path, reason="already locked")
+
+    def fail_run(*_args: Any, **_kwargs: Any) -> object:
+        raise AssertionError("subprocess should not be started")
+
+    monkeypatch.setattr(api_module, "acquire_update_server_lock", fail_lock)
+    monkeypatch.setattr(api_module.subprocess, "run", fail_run)
+
+    with TestClient(app) as client:
+        response = client.post("/admin/update-server")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "error": "update_lock_unavailable",
+        "message": "already locked",
+        "lock_path": str(lock_path),
+    }
+
+
 @pytest.mark.parametrize(
     ("method", "path"),
     [
@@ -919,7 +1260,6 @@ def test_cli_serve_loads_config_and_runs_uvicorn(tmp_path: Path, monkeypatch: py
         shard="Master",
         host="0.0.0.0",
         port=9988,
-        use_console_flag=True,
         auto_start_server=True,
     )
 
@@ -952,7 +1292,10 @@ def test_cli_serve_loads_config_and_runs_uvicorn(tmp_path: Path, monkeypatch: py
     assert calls["config_path"] == tmp_path / "config.json"
     assert calls["overrides"]["host"] == "127.0.0.1"
     assert calls["overrides"]["port"] == 7777
+    assert calls["overrides"]["steam_dir"] is None
     assert calls["overrides"]["auto_start_server"] is None
+    assert calls["overrides"]["fix_server_workshop"] is None
+    assert calls["overrides"]["setup_mods"] is None
     assert calls["loaded_config"] is config
     assert calls["create_app_config_path"] == tmp_path / "config.json"
     assert calls["create_app_overrides"] == calls["overrides"]
@@ -980,7 +1323,6 @@ def test_cli_serve_auto_start_server_override(
         shard="Master",
         host="127.0.0.1",
         port=8765,
-        use_console_flag=True,
         auto_start_server=expected,
     )
 
@@ -997,3 +1339,55 @@ def test_cli_serve_auto_start_server_override(
 
     assert result == 0
     assert calls["overrides"]["auto_start_server"] is expected
+
+
+@pytest.mark.parametrize(
+    ("flag", "field", "expected"),
+    [
+        ("--fix-server-workshop", "fix_server_workshop", True),
+        ("--no-fix-server-workshop", "fix_server_workshop", False),
+        ("--setup-mods", "setup_mods", True),
+        ("--no-setup-mods", "setup_mods", False),
+    ],
+)
+def test_cli_serve_maintenance_boolean_overrides(
+    flag: str,
+    field: str,
+    expected: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+    config = make_api_config(tmp_path)
+
+    def fake_load_config(config_path: Path | None, overrides: dict[str, Any]) -> DSTApiConfig:
+        calls["config_path"] = config_path
+        calls["overrides"] = overrides
+        return config
+
+    monkeypatch.setattr(api_cli, "load_config", fake_load_config)
+    monkeypatch.setattr(api_cli, "create_app", lambda loaded_config, **_kwargs: "app")
+    monkeypatch.setattr(api_cli.uvicorn, "run", lambda *args, **kwargs: None)
+
+    result = api_cli.main(["serve", "-c", str(tmp_path / "config.json"), flag])
+
+    assert result == 0
+    assert calls["overrides"][field] is expected
+
+
+def test_cli_serve_steam_dir_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+    config = make_api_config(tmp_path)
+
+    def fake_load_config(config_path: Path | None, overrides: dict[str, Any]) -> DSTApiConfig:
+        calls["overrides"] = overrides
+        return config
+
+    monkeypatch.setattr(api_cli, "load_config", fake_load_config)
+    monkeypatch.setattr(api_cli, "create_app", lambda loaded_config, **_kwargs: "app")
+    monkeypatch.setattr(api_cli.uvicorn, "run", lambda *args, **kwargs: None)
+
+    result = api_cli.main(["serve", "--steam-dir", str(tmp_path / "steam-cli")])
+
+    assert result == 0
+    assert calls["overrides"]["steam_dir"] == tmp_path / "steam-cli"

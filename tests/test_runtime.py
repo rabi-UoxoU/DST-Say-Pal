@@ -6,7 +6,19 @@ import threading
 import time
 from pathlib import Path
 
-from dst_say_pal.runtime import DSTManager, DSTRuntime, ServerUnavailableError
+import pytest
+
+import dst_say_pal.runtime as runtime_module
+from dst_say_pal.maintenance import WorkshopRepairError
+from dst_say_pal.runtime import (
+    API_BEGIN_MARKER,
+    API_COMMAND_ID_PREFIX,
+    API_RESULT_MARKER,
+    API_RETURN_MARKER,
+    DSTManager,
+    DSTRuntime,
+    ServerUnavailableError,
+)
 
 
 class FakeManager:
@@ -87,7 +99,6 @@ def test_lifecycle_log_state_machine_reaches_ready_and_stopping(tmp_path) -> Non
         klei_dir=klei_dir,
         cluster="Cluster_1",
         shard="Master",
-        use_console_flag=True,
     )
     runtime = DSTRuntime(manager)
     runtime.lifecycle_state = "starting"
@@ -112,11 +123,163 @@ def test_dst_manager_exposes_separate_shard_chat_log_path(tmp_path) -> None:
         klei_dir=tmp_path / "klei",
         cluster="Cluster_1",
         shard="Master",
-        use_console_flag=True,
     )
 
     assert manager.shard_log == tmp_path / "klei" / "Cluster_1" / "Master" / "server_log.txt"
     assert manager.shard_chat_log == tmp_path / "klei" / "Cluster_1" / "Master" / "server_chat_log.txt"
+
+
+def _install_layout(tmp_path: Path) -> tuple[Path, Path]:
+    install_dir = tmp_path / "server"
+    klei_dir = tmp_path / "klei"
+    (install_dir / "mods").mkdir(parents=True)
+    (install_dir / "bin64").mkdir(parents=True)
+    (klei_dir / "Cluster_1" / "Master").mkdir(parents=True)
+    return install_dir, klei_dir
+
+
+def _manager_for_start(tmp_path: Path, **kwargs: object) -> DSTManager:
+    install_dir, klei_dir = _install_layout(tmp_path)
+    return DSTManager(
+        install_dir=install_dir,
+        klei_dir=klei_dir,
+        cluster="Cluster_1",
+        shard="Master",
+        steam_dir=tmp_path / "steam",
+        **kwargs,
+    )
+
+
+class StartedProcess:
+    pid = 12345
+
+    def poll(self) -> int | None:
+        return None
+
+
+def _patch_spawn(monkeypatch: pytest.MonkeyPatch, events: list[str], commands: list[list[str]] | None = None) -> None:
+    def fake_popen(args: list[str], *_args: object, **_kwargs: object) -> StartedProcess:
+        events.append("spawn")
+        if commands is not None:
+            commands.append(args)
+        return StartedProcess()
+
+    monkeypatch.setattr(runtime_module.subprocess, "Popen", fake_popen)
+
+
+def test_start_does_not_pass_console_flag(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager_for_start(tmp_path, fix_server_workshop=False, setup_mods=False)
+    events: list[str] = []
+    commands: list[list[str]] = []
+    _patch_spawn(monkeypatch, events, commands)
+
+    manager.start()
+
+    assert events == ["spawn"]
+    assert commands == [
+        [
+            str(tmp_path / "server" / "bin64" / "dontstarve_dedicated_server_nullrenderer_x64"),
+            "-cluster",
+            "Cluster_1",
+            "-shard",
+            "Master",
+        ]
+    ]
+    manager._close_pty()
+
+
+def test_start_repairs_workshop_before_setup_mods_and_spawn(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager_for_start(tmp_path)
+    (manager.shard_dir / "modoverrides.lua").write_text('return { ["workshop-123"] = {} }', encoding="utf-8")
+    events: list[str] = []
+
+    def fake_repair(steam_dir: Path, install_dir: Path) -> tuple[object, ...]:
+        assert steam_dir == tmp_path / "steam"
+        assert install_dir == tmp_path / "server"
+        events.append("repair")
+        return ()
+
+    original_setup_mods = manager.setup_mods
+
+    def recording_setup_mods() -> list[str]:
+        events.append("setup_mods")
+        return original_setup_mods()
+
+    monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fake_repair)
+    manager.setup_mods = recording_setup_mods  # type: ignore[method-assign]
+    _patch_spawn(monkeypatch, events)
+
+    manager.start()
+
+    assert events == ["repair", "setup_mods", "spawn"]
+    assert (tmp_path / "server" / "mods" / "dedicated_server_mods_setup.lua").read_text(encoding="utf-8") == (
+        'ServerModSetup("123")\n'
+    )
+    manager._close_pty()
+
+
+def test_start_repair_failure_does_not_spawn(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager_for_start(tmp_path)
+    events: list[str] = []
+    error = WorkshopRepairError(
+        arch="64",
+        source=tmp_path / "steam" / "steamcmd" / "linux64" / "steamclient.so",
+        target=tmp_path / "server" / "bin64" / "lib64" / "steamclient.so",
+        message="source steamclient.so is missing",
+    )
+
+    def fake_repair(_steam_dir: Path, _install_dir: Path) -> tuple[object, ...]:
+        events.append("repair")
+        raise error
+
+    monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fake_repair)
+    _patch_spawn(monkeypatch, events)
+
+    with pytest.raises(WorkshopRepairError):
+        manager.start()
+
+    assert events == ["repair"]
+    assert manager.last_workshop_repair_error == error.to_dict()
+    assert manager.proc is None
+
+
+def test_start_with_fix_server_workshop_false_does_not_access_steamclient(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager_for_start(tmp_path, fix_server_workshop=False)
+    events: list[str] = []
+
+    def fail_repair(_steam_dir: Path, _install_dir: Path) -> tuple[object, ...]:
+        raise AssertionError("repair should not be called")
+
+    monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fail_repair)
+    _patch_spawn(monkeypatch, events)
+
+    manager.start()
+
+    assert events == ["spawn"]
+    assert manager.last_workshop_repair == []
+    manager._close_pty()
+
+
+def test_start_with_setup_mods_false_does_not_write_mod_setup_file(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager_for_start(tmp_path, fix_server_workshop=False, setup_mods=False)
+    (manager.shard_dir / "modoverrides.lua").write_text('return { ["workshop-456"] = {} }', encoding="utf-8")
+    events: list[str] = []
+    _patch_spawn(monkeypatch, events)
+
+    manager.start()
+
+    assert events == ["spawn"]
+    assert not (tmp_path / "server" / "mods" / "dedicated_server_mods_setup.lua").exists()
+    manager._close_pty()
+
+
+def test_dst_manager_prefixes_server_console_output_with_debug(tmp_path, capfd: pytest.CaptureFixture[str]) -> None:
+    manager = _manager_for_start(tmp_path, fix_server_workshop=False, setup_mods=False)
+
+    manager._write_debug_prefixed_console_bytes(b"first line\npartial")
+    manager._write_debug_prefixed_console_bytes(b" line\n")
+
+    assert capfd.readouterr().out == "DEBUG:    first line\nDEBUG:    partial line\n"
 
 
 class MarkerManager(DSTManager):
@@ -126,7 +289,6 @@ class MarkerManager(DSTManager):
             klei_dir=tmp_path / "klei",
             cluster="Cluster_1",
             shard="Master",
-            use_console_flag=True,
         )
         self.sent_lua = ""
         self.log_lines: list[str] = []
@@ -137,8 +299,8 @@ class MarkerManager(DSTManager):
         assert match is not None
         command_id = match.group(1)
         self.log_lines = [
-            f"__MCP_BEGIN__|{command_id}",
-            f"__MCP_RETURN__|{command_id}|true|nil",
+            f"{API_BEGIN_MARKER}|{command_id}",
+            f"{API_RETURN_MARKER}|{command_id}|true|nil",
         ]
 
     def pump_pty(self, duration: float = 0.0) -> None:
@@ -160,9 +322,12 @@ def test_run_lua_with_marker_wraps_command_and_tracks_return(tmp_path) -> None:
 
     assert result["accepted"] is True
     assert result["returned"] is True
-    assert "__MCP_RETURN__|" in result["return_line"]
-    assert "print('__MCP_BEGIN__|'..id)" in manager.sent_lua
+    assert f"{API_RETURN_MARKER}|" in result["return_line"]
+    assert result["command_id"].startswith(API_COMMAND_ID_PREFIX)
+    assert f"print('{API_BEGIN_MARKER}|'..id)" in manager.sent_lua
     assert 'local ok,err=pcall(function() print("probe") end)' in manager.sent_lua
+    assert "__MCP_" not in manager.sent_lua
+    assert "mcp_" not in str(result["command_id"])
 
 
 def test_run_tracked_command_captures_result_marker(tmp_path) -> None:
@@ -174,21 +339,25 @@ def test_run_tracked_command_captures_result_marker(tmp_path) -> None:
         assert match is not None
         command_id = match.group(1)
         manager.log_lines = [
-            f"__MCP_BEGIN__|{command_id}|count-prefabs",
-            f"__MCP_RESULT__|{command_id}|42",
-            f"__MCP_RETURN__|{command_id}|true|nil",
+            f"{API_BEGIN_MARKER}|{command_id}|count-prefabs",
+            f"{API_RESULT_MARKER}|{command_id}|42",
+            f"{API_RETURN_MARKER}|{command_id}|true|nil",
         ]
 
     manager.send_lua = send_lua  # type: ignore[method-assign]
 
-    result = manager.run_tracked_command("count-prefabs", '__mcp_result = c_countprefabs("chester", false)', timeout=1)
+    result = manager.run_tracked_command("count-prefabs", '__api_result = c_countprefabs("chester", false)', timeout=1)
 
     assert result["accepted"] is True
     assert result["returned"] is True
     assert result["return_success"] is True
     assert result["result"] == "42"
     assert result["completed"] is True
-    assert "__MCP_RESULT__" in manager.sent_lua
+    assert str(result["command_id"]).startswith(f"{API_COMMAND_ID_PREFIX}count_prefabs_")
+    assert API_RESULT_MARKER in manager.sent_lua
+    assert "__api_result" in manager.sent_lua
+    assert "__MCP_" not in manager.sent_lua
+    assert "__mcp_result" not in manager.sent_lua
 
 
 class FakeProcess:
@@ -261,7 +430,7 @@ class RuntimeFakeManager:
         return None
 
     def run_lua_with_marker(self, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
-        return {"accepted": True, "returned": True, "return_line": "__MCP_RETURN__|id|true|nil"}
+        return {"accepted": True, "returned": True, "return_line": "__API_RETURN__|id|true|nil"}
 
     def run_tracked_command(self, command_name: str, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
         self.tracked_commands.append((command_name, {"lua_body": lua_body, "timeout": timeout}))
@@ -360,7 +529,6 @@ class HangingShutdownManager(DSTManager):
             klei_dir=tmp_path / "klei",
             cluster="Cluster_1",
             shard="Master",
-            use_console_flag=True,
             shutdown_hup_delay=0.02,
         )
         self.proc = FakeProcess()  # type: ignore[assignment]
@@ -410,3 +578,10 @@ def test_runtime_source_has_no_legacy_project_imports_or_reference_paths() -> No
     assert "/home/agent/dstds-control" not in source
     assert "dstds_control" not in source
     assert "references" not in source
+
+
+def test_runtime_source_does_not_generate_mcp_markers_or_command_ids() -> None:
+    source = Path("src/dst_say_pal/runtime.py").read_text(encoding="utf-8")
+
+    assert "__MCP_" not in source
+    assert "mcp_" not in source

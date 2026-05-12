@@ -25,8 +25,8 @@ def test_announce_builder_supports_cancel_and_optional_args() -> None:
 
 
 def test_count_builders_reject_lua_injection() -> None:
-    assert build_count_prefabs("chester") == '__mcp_result = c_countprefabs("chester", false)'
-    assert build_count_tagged("structure") == '__mcp_result = c_counttagged("structure", false)'
+    assert build_count_prefabs("chester") == '__api_result = c_countprefabs("chester", false)'
+    assert build_count_tagged("structure") == '__api_result = c_counttagged("structure", false)'
 
     with pytest.raises(ValueError):
         build_count_prefabs('chester"); c_shutdown(); --')

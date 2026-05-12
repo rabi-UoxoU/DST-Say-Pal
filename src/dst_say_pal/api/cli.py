@@ -20,12 +20,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--port", type=int)
     serve.add_argument("--install-dir", type=Path)
     serve.add_argument("--klei-dir", type=Path)
+    serve.add_argument("--steam-dir", type=Path)
     serve.add_argument("--cluster")
     serve.add_argument("--shard")
-    serve.add_argument("--no-console-flag", action="store_true")
     auto_start = serve.add_mutually_exclusive_group()
     auto_start.add_argument("--auto-start-server", dest="auto_start_server", action="store_true", default=None)
     auto_start.add_argument("--no-auto-start-server", dest="auto_start_server", action="store_false")
+    fix_workshop = serve.add_mutually_exclusive_group()
+    fix_workshop.add_argument("--fix-server-workshop", dest="fix_server_workshop", action="store_true", default=None)
+    fix_workshop.add_argument("--no-fix-server-workshop", dest="fix_server_workshop", action="store_false")
+    setup_mods = serve.add_mutually_exclusive_group()
+    setup_mods.add_argument("--setup-mods", dest="setup_mods", action="store_true", default=None)
+    setup_mods.add_argument("--no-setup-mods", dest="setup_mods", action="store_false")
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -34,10 +40,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "port": args.port,
             "install_dir": args.install_dir,
             "klei_dir": args.klei_dir,
+            "steam_dir": args.steam_dir,
             "cluster": args.cluster,
             "shard": args.shard,
-            "use_console_flag": False if args.no_console_flag else None,
             "auto_start_server": args.auto_start_server,
+            "fix_server_workshop": args.fix_server_workshop,
+            "setup_mods": args.setup_mods,
         }
         config = load_config(args.config, overrides)
         app = create_app(config, config_path=args.config, overrides=overrides)

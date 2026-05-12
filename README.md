@@ -16,14 +16,14 @@ Python import package 是 `dst_say_pal`；Python distribution 和 CLI 命令名�
 uv sync --dev
 ```
 
-如果在其他环境中只做运行时安装，按普通 Python 包安装即可，并提供与 `dst_api_config.json.example` 匹配的配置文件。
+如果在其他环境中只做运行时安装，按普通 Python 包安装即可，并提供与 `dst_say_pal_api.json.example` 匹配的配置文件。
 
 ## 配置
 
-API 默认从项目根目录的 `dst_api_config.json` 加载 JSON 配置。也可以显式传入配置文件：
+API 默认从项目根目录的 `dst_api_config.json` 加载 JSON 配置。仓库提供 `dst_say_pal_api.json.example` 作为示例；也可以显式传入任意配置文件：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_api_config.json
+uv run dst-say-pal-api serve --config dst_say_pal_api.json
 ```
 
 示例：
@@ -31,26 +31,30 @@ uv run dst-say-pal-api serve --config dst_api_config.json
 ```json
 {
   "install_dir": "~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server",
+  "steam_dir": "~/.local/share/Steam",
   "klei_dir": "~/.klei/DoNotStarveTogether",
   "cluster": "Cluster_1",
   "shard": "Master",
   "host": "127.0.0.1",
   "port": 8765,
-  "use_console_flag": true,
-  "auto_start_server": true
+  "auto_start_server": true,
+  "fix_server_workshop": true,
+  "setup_mods": true
 }
 ```
 
 字段说明：
 
 - `install_dir`：DST dedicated server 安装目录。
+- `steam_dir`：Steam 根目录，默认 `~/.local/share/Steam`。API 会在该目录下查找 `steamcmd/steamcmd.sh`。
 - `klei_dir`：包含 cluster 数据的 Klei 数据目录。
 - `cluster`：`klei_dir` 下的 cluster 目录名。
 - `shard`：shard 名称，通常是 `Master` 或 `Caves`。
 - `host`：HTTP API 绑定地址。
 - `port`：HTTP API 绑定端口。
-- `use_console_flag`：是否用 console flag 启动 DST。
 - `auto_start_server`：API 启动时是否自动启动 DST Server，默认 `true`。设为 `false` 时 API 控制面会先上线，之后通过 `start` 控制命令启动 Server。
+- `fix_server_workshop`：启动 DST Server 前是否修复 Workshop 依赖的 `steamclient.so`，默认 `true`。设为 `false` 或使用 `--no-fix-server-workshop` 可关闭。
+- `setup_mods`：启动 DST Server 前是否生成 MOD setup 文件，默认 `true`。设为 `false` 或使用 `--no-setup-mods` 可关闭。
 
 带 `DST_SAY_PAL_` 前缀的环境变量会覆盖配置文件中的值：
 
@@ -61,8 +65,10 @@ DST_SAY_PAL_CLUSTER=Cluster_1
 DST_SAY_PAL_SHARD=Master
 DST_SAY_PAL_HOST=127.0.0.1
 DST_SAY_PAL_PORT=8765
-DST_SAY_PAL_USE_CONSOLE_FLAG=true
 DST_SAY_PAL_AUTO_START_SERVER=true
+DST_SAY_PAL_STEAM_DIR=/srv/steam
+DST_SAY_PAL_FIX_SERVER_WORKSHOP=true
+DST_SAY_PAL_SETUP_MODS=true
 ```
 
 MCP server 连接配置使用：
@@ -77,24 +83,25 @@ DST_SAY_PAL_MCP_TIMEOUT=420
 启动 API server：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_api_config.json
+uv run dst-say-pal-api serve --config dst_say_pal_api.json
 ```
 
 API 命令参数可以覆盖配置文件中的值：
 
 ```bash
 uv run dst-say-pal-api serve \
-  --config dst_api_config.json \
+  --config dst_say_pal_api.json \
   --host 127.0.0.1 \
   --port 8765 \
   --cluster Cluster_1 \
-  --shard Master
+  --shard Master \
+  --steam-dir ~/.local/share/Steam
 ```
 
 如果只启动 API 控制面而不立即启动 DST Server：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_api_config.json --no-auto-start-server
+uv run dst-say-pal-api serve --config dst_say_pal_api.json --no-auto-start-server
 ```
 
 使用手动 HTTP client：
@@ -205,6 +212,7 @@ HTTP API 暴露以下接口：
 
 - `GET /admin/health`
 - `POST /admin/reload`
+- `POST /admin/update-server`
 - `GET /server/status`
 - `POST /server/start`
 - `POST /server/stop`
@@ -225,6 +233,12 @@ HTTP API 暴露以下接口：
 - `WS /server/stream/logs/chat`
 
 事实状态和事件通过 API 的 admin、server status、job 和 raw log endpoints 向外流出。Raw chat log API 只返回或推送原始日志行，不解析聊天内容，也不提供解析后的 chat event endpoint；系统聊天事件解析发生在 Agent Host 的 Event Bus 聊天源中。会修改服务器状态的操作由 API runtime boundary 排队或执行。
+
+`POST /admin/update-server` 用固定 Steam app id `343050` 更新 DST Dedicated Server。该接口不接受 app id、credentials、命令或 shell 片段；调用时 DST Server 必须处于 `stopped` 状态，否则返回 `409 server_not_stopped`。API 使用 `${steam_dir}/steamcmd/steamcmd.sh +login anonymous +app_update 343050 +quit`，并通过 `${install_dir}/.dst-say-pal-update.lock` 获取安装目录级文件锁，避免同一安装目录并发更新。HTTP 响应中的 `output_tail` 是过滤后的限长诊断输出，会移除高频 SteamCMD 进度行；完整 SteamCMD 输出会写入 API 进程控制台并逐行带 `DEBUG:` 前缀。
+
+API 转发 DST Server console output 和 SteamCMD output 到控制台时使用 `DEBUG:` 前缀，以便和 API 自身的 `INFO:` access log 区分。该前缀不写入 DST raw log 文件，也不会出现在 HTTP `output_tail` 字段中。
+
+API runtime 注入到 DST 日志中的内部 marker 使用 `API` 命名，例如 `__API_BEGIN__`、`__API_RESULT__`、`__API_RETURN__`、`__API_HEALTH__` 和 `__API_READY__`，命令 ID 使用 `api_` 前缀。MCP stdio adapter、MCP tool 名称和外部 MCP 配置命名保持不变。
 
 ## 开发
 

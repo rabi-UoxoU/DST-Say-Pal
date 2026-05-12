@@ -19,8 +19,10 @@ _ENV_TO_FIELD = {
     f"{ENV_PREFIX}SHARD": "shard",
     f"{ENV_PREFIX}HOST": "host",
     f"{ENV_PREFIX}PORT": "port",
-    f"{ENV_PREFIX}USE_CONSOLE_FLAG": "use_console_flag",
     f"{ENV_PREFIX}AUTO_START_SERVER": "auto_start_server",
+    f"{ENV_PREFIX}STEAM_DIR": "steam_dir",
+    f"{ENV_PREFIX}FIX_SERVER_WORKSHOP": "fix_server_workshop",
+    f"{ENV_PREFIX}SETUP_MODS": "setup_mods",
 }
 
 
@@ -32,14 +34,17 @@ class DSTApiConfig:
     shard: str = "Master"
     host: str = "127.0.0.1"
     port: int = 8765
-    use_console_flag: bool = True
     auto_start_server: bool = True
+    steam_dir: Path = Path("~/.local/share/Steam")
+    fix_server_workshop: bool = True
+    setup_mods: bool = True
 
     def resolved(self) -> "DSTApiConfig":
         return replace(
             self,
             install_dir=self.install_dir.expanduser().resolve(),
             klei_dir=self.klei_dir.expanduser().resolve(),
+            steam_dir=self.steam_dir.expanduser().resolve(),
         )
 
 
@@ -75,12 +80,16 @@ def _coerce_config(data: dict[str, Any]) -> DSTApiConfig:
         coerced["install_dir"] = Path(coerced["install_dir"])
     if "klei_dir" in coerced:
         coerced["klei_dir"] = Path(coerced["klei_dir"])
+    if "steam_dir" in coerced:
+        coerced["steam_dir"] = Path(coerced["steam_dir"])
     if "port" in coerced:
         coerced["port"] = _coerce_port(coerced["port"])
-    if "use_console_flag" in coerced:
-        coerced["use_console_flag"] = _coerce_bool(coerced["use_console_flag"], "use_console_flag")
     if "auto_start_server" in coerced:
         coerced["auto_start_server"] = _coerce_bool(coerced["auto_start_server"], "auto_start_server")
+    if "fix_server_workshop" in coerced:
+        coerced["fix_server_workshop"] = _coerce_bool(coerced["fix_server_workshop"], "fix_server_workshop")
+    if "setup_mods" in coerced:
+        coerced["setup_mods"] = _coerce_bool(coerced["setup_mods"], "setup_mods")
 
     return DSTApiConfig(**coerced)
 

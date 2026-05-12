@@ -140,12 +140,12 @@ def build_gather_players() -> str:
 
 def build_count_prefabs(prefab: str) -> str:
     validate_identifier(prefab, "prefab")
-    return f"__mcp_result = c_countprefabs({lua_string(prefab)}, false)"
+    return f"__api_result = c_countprefabs({lua_string(prefab)}, false)"
 
 
 def build_count_tagged(tag: str) -> str:
     validate_identifier(tag, "tag")
-    return f"__mcp_result = c_counttagged({lua_string(tag)}, false)"
+    return f"__api_result = c_counttagged({lua_string(tag)}, false)"
 
 
 def build_command(command: str, params: dict[str, Any]) -> str:

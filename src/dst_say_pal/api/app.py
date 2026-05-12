@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import subprocess
+import sys
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, fields, replace
 from http import HTTPStatus
@@ -13,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from dst_say_pal.config import DSTApiConfig, load_config
 from dst_say_pal.log_stream import RawLogEventHub, RawLogReadResponse, RawLogSource, RawLogTailer, read_raw_log
+from dst_say_pal.maintenance import UpdateServerLockError, WorkshopRepairError, acquire_update_server_lock
 from dst_say_pal.runtime import DSTManager, DSTRuntime, ServerUnavailableError
 
 from .schemas import (
@@ -29,6 +34,14 @@ from .schemas import (
 
 logger = logging.getLogger(__name__)
 
+UPDATE_SERVER_APP_ID = "343050"
+UPDATE_SERVER_OUTPUT_TAIL_LINES = 80
+UPDATE_SERVER_TIMEOUT_SECONDS = 1800.0
+STEAMCMD_PROGRESS_PATTERNS = (
+    re.compile(r"^\[\s*(?:\d+%|-+)\]\s+Downloading update\b"),
+    re.compile(r"^\s*Update state \(0x[0-9a-fA-F]+\)\s+[^,]+,\s+progress:"),
+)
+
 
 @dataclass
 class APIConfigRuntime:
@@ -38,8 +51,8 @@ class APIConfigRuntime:
 
 
 API_RESTART_FIELDS = {"host", "port"}
-SERVER_RESTART_FIELDS = {"install_dir", "klei_dir", "cluster", "shard", "use_console_flag"}
-RUNTIME_APPLIED_FIELDS = {"auto_start_server"}
+SERVER_RESTART_FIELDS = {"install_dir", "klei_dir", "cluster", "shard", "steam_dir"}
+RUNTIME_APPLIED_FIELDS = {"auto_start_server", "fix_server_workshop", "setup_mods"}
 
 
 def create_app(
@@ -53,7 +66,9 @@ def create_app(
         klei_dir=config.klei_dir,
         cluster=config.cluster,
         shard=config.shard,
-        use_console_flag=config.use_console_flag,
+        steam_dir=config.steam_dir,
+        fix_server_workshop=config.fix_server_workshop,
+        setup_mods=config.setup_mods,
     )
     runtime = DSTRuntime(manager, initial_desired_running=config.auto_start_server)
     raw_log_hub = RawLogEventHub()
@@ -94,6 +109,20 @@ def create_app(
                 "detail": {
                     "error": exc.error_type,
                     "message": str(exc),
+                    "status": runtime.status(),
+                }
+            },
+        )
+
+    @app.exception_handler(WorkshopRepairError)
+    async def workshop_repair_error_handler(_request: Request, exc: WorkshopRepairError) -> JSONResponse:
+        return JSONResponse(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            content={
+                "detail": {
+                    "error": exc.error_type,
+                    "message": str(exc),
+                    "repair": exc.to_dict(),
                     "status": runtime.status(),
                 }
             },
@@ -140,6 +169,8 @@ def create_app(
                 }
                 if field_name == "auto_start_server":
                     requires_start = _apply_auto_start_reload(runtime, previous_value, loaded_value)
+                elif field_name in {"fix_server_workshop", "setup_mods"}:
+                    runtime.manager.apply_runtime_config(**{field_name: loaded_value})
             elif field_name in API_RESTART_FIELDS:
                 requires_restart[field_name] = {
                     **change,
@@ -164,6 +195,109 @@ def create_app(
             "effective": _serialize_config(config_runtime.effective),
             "server_status": runtime.status(),
         }
+
+    @app.post("/admin/update-server")
+    async def update_server(request: Request) -> dict[str, Any]:
+        status_snapshot = runtime.status()
+        lifecycle_state = str(status_snapshot.get("lifecycle_state", "unknown"))
+        if lifecycle_state != "stopped":
+            raise HTTPException(
+                status_code=HTTPStatus.CONFLICT,
+                detail={
+                    "error": "server_not_stopped",
+                    "message": "The DST server must be stopped before running SteamCMD update-server.",
+                    "status": status_snapshot,
+                },
+            )
+
+        body = await request.body()
+        if body.strip():
+            raise HTTPException(
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+                detail={
+                    "error": "request_body_not_allowed",
+                    "message": "POST /admin/update-server accepts an empty request body only.",
+                },
+            )
+
+        config_runtime: APIConfigRuntime = app.state.config_runtime
+        steamcmd_dir = config_runtime.effective.steam_dir / "steamcmd"
+        steamcmd_path = steamcmd_dir / "steamcmd.sh"
+        if not steamcmd_path.exists():
+            raise HTTPException(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "steamcmd_unavailable",
+                    "message": "SteamCMD executable was not found.",
+                    "path": str(steamcmd_path),
+                },
+            )
+        if not steamcmd_path.is_file() or not os.access(steamcmd_path, os.X_OK):
+            raise HTTPException(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "steamcmd_unavailable",
+                    "message": "SteamCMD executable is not executable.",
+                    "path": str(steamcmd_path),
+                },
+            )
+
+        try:
+            with acquire_update_server_lock(runtime.manager.install_dir) as update_lock:
+                argv = [str(steamcmd_path), "+login", "anonymous", "+app_update", UPDATE_SERVER_APP_ID, "+quit"]
+                try:
+                    completed = subprocess.run(
+                        argv,
+                        cwd=steamcmd_dir,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=UPDATE_SERVER_TIMEOUT_SECONDS,
+                        shell=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    _write_steamcmd_output_to_console(exc.stdout or "")
+                    output = _filtered_steamcmd_output_tail(exc.stdout or "", UPDATE_SERVER_OUTPUT_TAIL_LINES)
+                    raise HTTPException(
+                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                        detail={
+                            "error": "steamcmd_timeout",
+                            "message": "SteamCMD update-server timed out.",
+                            "app_id": UPDATE_SERVER_APP_ID,
+                            "output_tail": output,
+                            "lock_path": str(update_lock.lock_path),
+                        },
+                    ) from exc
+                _write_steamcmd_output_to_console(completed.stdout or "")
+                output_tail = _filtered_steamcmd_output_tail(completed.stdout or "", UPDATE_SERVER_OUTPUT_TAIL_LINES)
+                result = {
+                    "command_started": True,
+                    "completed": True,
+                    "exit_code": completed.returncode,
+                    "app_id": UPDATE_SERVER_APP_ID,
+                    "output_tail": output_tail,
+                    "lock_path": str(update_lock.lock_path),
+                }
+        except UpdateServerLockError as exc:
+            raise HTTPException(
+                status_code=HTTPStatus.CONFLICT,
+                detail={
+                    "error": exc.error_type,
+                    "message": exc.reason,
+                    "lock_path": str(exc.lock_path),
+                },
+            ) from exc
+
+        if result["exit_code"] != 0:
+            raise HTTPException(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "steamcmd_failed",
+                    "message": "SteamCMD update-server exited with a non-zero status.",
+                    **result,
+                },
+            )
+        return result
 
     @app.get("/server/status")
     def status() -> dict[str, Any]:
@@ -347,6 +481,31 @@ def _apply_auto_start_reload(runtime: DSTRuntime, previous: bool, loaded: bool) 
         return False
 
     return True
+
+
+def _filtered_steamcmd_output_tail(output: str | bytes, max_lines: int) -> str:
+    text = _process_output_text(output)
+    lines = [line for line in text.splitlines() if not _is_steamcmd_progress_line(line)]
+    return "\n".join(lines[-max_lines:])
+
+
+def _is_steamcmd_progress_line(line: str) -> bool:
+    return any(pattern.match(line) for pattern in STEAMCMD_PROGRESS_PATTERNS)
+
+
+def _process_output_text(output: str | bytes) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output
+
+
+def _write_steamcmd_output_to_console(output: str | bytes) -> None:
+    text = _process_output_text(output)
+    if not text:
+        return
+    for line in text.splitlines():
+        sys.stdout.write(f"DEBUG:    {line}\n")
+    sys.stdout.flush()
 
 
 async def _stream_raw_log_websocket(

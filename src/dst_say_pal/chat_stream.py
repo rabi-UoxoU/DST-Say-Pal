@@ -284,7 +284,7 @@ class ChatLogTailer:
         return True
 
 
-_MCP_MARKER_RE = re.compile(r"__MCP_[A-Z_]*__")
+_API_MARKER_RE = re.compile(r"__API_[A-Z_]*__")
 _TIMESTAMP_PREFIX_RE = re.compile(r"^\[[^\]]+\]:\s*")
 _CHAT_TAGS = r"(?:Say|Whisper|Team\s+Say|TeamSay)"
 _USERID_RE = r"(?P<userid>[A-Z]{2}_[A-Za-z0-9_-]+)"
@@ -315,7 +315,7 @@ _NON_CHAT_PATTERNS = tuple(
         r"\b(?:Loading prefab|UnloadFrontendAssets|Reset() returning|World generated|Spawn request)\b",
         r"\b(?:ModIndex|workshop|dedicated_server_mods_setup|Known mod index)\b",
         r"\b(?:Client authenticated|Client disconnected|Connection failed|Network tick|Steam)\b",
-        r"\b(?:__MCP_BEGIN__|__MCP_RESULT__|__MCP_RETURN__|__MCP_HEALTH__|__MCP_READY__)\b",
+        r"\b(?:__API_BEGIN__|__API_RESULT__|__API_RETURN__|__API_HEALTH__|__API_READY__)\b",
         r"^\s*(?:c_|TheNet:|TheWorld:|ConsoleCommand|RemoteCommand|return\s|true\b|false\b|nil\b)",
     )
 )
@@ -378,7 +378,7 @@ class ChatMessageParser:
         )
 
     def _is_non_chat(self, normalized_line: str) -> bool:
-        if _MCP_MARKER_RE.search(normalized_line):
+        if _API_MARKER_RE.search(normalized_line):
             return True
         if any(pattern.search(normalized_line) for pattern in _NON_CHAT_PATTERNS):
             return True

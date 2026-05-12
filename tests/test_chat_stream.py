@@ -126,11 +126,11 @@ def test_parser_allows_missing_player_identity(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        "[00:00:01]: __MCP_BEGIN__|mcp_123|status",
-        "[00:00:01]: __MCP_RESULT__|mcp_123|{}",
-        "[00:00:01]: __MCP_RETURN__|mcp_123|true|nil",
-        "[00:00:01]: __MCP_HEALTH__|ready",
-        "[00:00:01]: __MCP_READY__|ready",
+        "[00:00:01]: __API_BEGIN__|api_123|status",
+        "[00:00:01]: __API_RESULT__|api_123|{}",
+        "[00:00:01]: __API_RETURN__|api_123|true|nil",
+        "[00:00:01]: __API_HEALTH__|ready",
+        "[00:00:01]: __API_READY__|ready",
         "[00:00:01]: Shutting down",
         "[00:00:01]: Registering master server in US lobby",
         "[00:00:01]: ModIndex: Load sequence finished",

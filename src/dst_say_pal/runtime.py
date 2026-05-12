@@ -17,6 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from .commands import COMMANDS, build_command
+from .maintenance import WorkshopRepairError, repair_workshop_steamclient
+
+
+API_COMMAND_ID_PREFIX = "api_"
+API_BEGIN_MARKER = "__API_BEGIN__"
+API_RESULT_MARKER = "__API_RESULT__"
+API_RETURN_MARKER = "__API_RETURN__"
+API_HEALTH_MARKER = "__API_HEALTH__"
+API_READY_MARKER = "__API_READY__"
 
 
 class DSTManager:
@@ -26,19 +35,26 @@ class DSTManager:
         klei_dir: Path,
         cluster: str,
         shard: str,
-        use_console_flag: bool,
         shutdown_hup_delay: float = 5.0,
+        steam_dir: Path | None = None,
+        fix_server_workshop: bool = True,
+        setup_mods: bool = True,
     ) -> None:
         self.install_dir = install_dir.resolve()
         self.klei_dir = klei_dir.expanduser().resolve()
+        self.steam_dir = (steam_dir or Path("~/.local/share/Steam")).expanduser().resolve()
         self.cluster = cluster
         self.shard = shard
-        self.use_console_flag = use_console_flag
         self.shutdown_hup_delay = shutdown_hup_delay
+        self.fix_server_workshop = fix_server_workshop
+        self.setup_mods_enabled = setup_mods
+        self.last_workshop_repair: list[dict[str, object]] = []
+        self.last_workshop_repair_error: dict[str, object] | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self.master_fd: int | None = None
         self.selector = selectors.DefaultSelector()
         self.pty_lock = threading.Lock()
+        self._console_line_start = True
 
     @property
     def shard_dir(self) -> Path:
@@ -64,18 +80,49 @@ class DSTManager:
         setup_path.write_text("".join(f'ServerModSetup("{mod}")\n' for mod in mods), encoding="utf-8")
         return mods
 
+    def apply_runtime_config(self, *, fix_server_workshop: bool | None = None, setup_mods: bool | None = None) -> None:
+        if fix_server_workshop is not None:
+            self.fix_server_workshop = fix_server_workshop
+        if setup_mods is not None:
+            self.setup_mods_enabled = setup_mods
+
     def start(self) -> None:
         if self.is_running():
             return
         self.cleanup_exited()
-        mods = self.setup_mods()
-        print(f"prepared {len(mods)} mod setup entries", flush=True)
+        if self.fix_server_workshop:
+            try:
+                results = repair_workshop_steamclient(self.steam_dir, self.install_dir)
+            except WorkshopRepairError as exc:
+                self.last_workshop_repair_error = exc.to_dict()
+                print(
+                    f"workshop steamclient repair failed arch={exc.arch} "
+                    f"source={exc.source} target={exc.target}: {exc.message}",
+                    flush=True,
+                )
+                raise
+            self.last_workshop_repair = [result.to_dict() for result in results]
+            self.last_workshop_repair_error = None
+            for result in results:
+                print(
+                    f"workshop steamclient repair {result.action} arch={result.arch} "
+                    f"source={result.source} target={result.target}",
+                    flush=True,
+                )
+        else:
+            self.last_workshop_repair = []
+            self.last_workshop_repair_error = None
+            print("workshop steamclient repair skipped", flush=True)
+
+        if self.setup_mods_enabled:
+            mods = self.setup_mods()
+            print(f"prepared {len(mods)} mod setup entries", flush=True)
+        else:
+            print("mod setup generation skipped", flush=True)
 
         bin_dir = self.install_dir / "bin64"
         binary = bin_dir / "dontstarve_dedicated_server_nullrenderer_x64"
         args = [str(binary), "-cluster", self.cluster, "-shard", self.shard]
-        if self.use_console_flag:
-            args.insert(1, "-console")
 
         master_fd, slave_fd = pty.openpty()
         env = os.environ.copy()
@@ -114,10 +161,17 @@ class DSTManager:
                         raise
                     if not data:
                         return
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
+                    self._write_debug_prefixed_console_bytes(data)
                 if duration and time.time() >= deadline:
                     return
+
+    def _write_debug_prefixed_console_bytes(self, data: bytes) -> None:
+        for line in data.splitlines(keepends=True):
+            if self._console_line_start:
+                sys.stdout.buffer.write(b"DEBUG:    ")
+            sys.stdout.buffer.write(line)
+            self._console_line_start = line.endswith((b"\n", b"\r"))
+        sys.stdout.buffer.flush()
 
     def send_lua(self, lua: str) -> None:
         if self.master_fd is None:
@@ -132,13 +186,13 @@ class DSTManager:
             self._close_pty()
 
     def run_lua_with_marker(self, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
-        command_id = f"mcp_{uuid.uuid4().hex}"
+        command_id = f"{API_COMMAND_ID_PREFIX}{uuid.uuid4().hex}"
         offset = self._log_size()
         wrapped = (
             f"local id='{command_id}'; "
-            f"print('__MCP_BEGIN__|'..id); "
+            f"print('{API_BEGIN_MARKER}|'..id); "
             f"local ok,err=pcall(function() {lua_body} end); "
-            f"print('__MCP_RETURN__|'..id..'|'..tostring(ok)..'|'..tostring(err))"
+            f"print('{API_RETURN_MARKER}|'..id..'|'..tostring(ok)..'|'..tostring(err))"
         )
         self.send_lua(wrapped)
 
@@ -151,9 +205,9 @@ class DSTManager:
             self.pump_pty(0)
             lines, cursor = self._read_log_since(cursor)
             for line in lines:
-                if f"__MCP_BEGIN__|{command_id}" in line:
+                if f"{API_BEGIN_MARKER}|{command_id}" in line:
                     accepted = True
-                if f"__MCP_RETURN__|{command_id}" in line:
+                if f"{API_RETURN_MARKER}|{command_id}" in line:
                     returned = True
                     return_line = line
             if returned:
@@ -164,15 +218,15 @@ class DSTManager:
 
     def run_tracked_command(self, command_name: str, lua_body: str, timeout: float = 10.0) -> dict[str, object]:
         started_at = time.time()
-        command_id = f"mcp_{command_name.replace('-', '_')}_{uuid.uuid4().hex}"
+        command_id = f"{API_COMMAND_ID_PREFIX}{command_name.replace('-', '_')}_{uuid.uuid4().hex}"
         offset = self._log_size()
         wrapped = (
             f"local id='{command_id}'; "
-            f"print('__MCP_BEGIN__|'..id..'|{command_name}'); "
-            "local __mcp_result=nil; "
+            f"print('{API_BEGIN_MARKER}|'..id..'|{command_name}'); "
+            "local __api_result=nil; "
             f"local ok,err=pcall(function() {lua_body} end); "
-            "if __mcp_result ~= nil then print('__MCP_RESULT__|'..id..'|'..tostring(__mcp_result)) end; "
-            "print('__MCP_RETURN__|'..id..'|'..tostring(ok)..'|'..tostring(err))"
+            f"if __api_result ~= nil then print('{API_RESULT_MARKER}|'..id..'|'..tostring(__api_result)) end; "
+            f"print('{API_RETURN_MARKER}|'..id..'|'..tostring(ok)..'|'..tostring(err))"
         )
         self.send_lua(wrapped)
 
@@ -193,16 +247,16 @@ class DSTManager:
             self.pump_pty(0)
             lines, cursor = self._read_log_since(cursor)
             for line in lines:
-                if f"__MCP_BEGIN__|{command_id}" in line:
+                if f"{API_BEGIN_MARKER}|{command_id}" in line:
                     state["accepted"] = True
                     self._add_evidence(state, line)
-                elif f"__MCP_RESULT__|{command_id}|" in line:
-                    state["result"] = line.rsplit(f"__MCP_RESULT__|{command_id}|", 1)[-1]
+                elif f"{API_RESULT_MARKER}|{command_id}|" in line:
+                    state["result"] = line.rsplit(f"{API_RESULT_MARKER}|{command_id}|", 1)[-1]
                     self._add_evidence(state, line)
-                elif f"__MCP_RETURN__|{command_id}|" in line:
+                elif f"{API_RETURN_MARKER}|{command_id}|" in line:
                     state["returned"] = True
                     state["return_line"] = line
-                    state["return_success"] = f"__MCP_RETURN__|{command_id}|true|" in line
+                    state["return_success"] = f"{API_RETURN_MARKER}|{command_id}|true|" in line
                     self._add_evidence(state, line)
             if state["returned"]:
                 break
@@ -214,14 +268,14 @@ class DSTManager:
 
     def regenerate_world(self, timeout: float = 300.0) -> dict[str, object]:
         old_session = self._latest_session_id()
-        command_id = f"mcp_regen_{uuid.uuid4().hex}"
+        command_id = f"{API_COMMAND_ID_PREFIX}regen_{uuid.uuid4().hex}"
         offset = self._log_size()
         pid_before = self.proc.pid if self.proc else None
         lua = (
             f"local id='{command_id}'; "
-            "print('__MCP_BEGIN__|'..id..'|c_regenerateworld'); "
+            f"print('{API_BEGIN_MARKER}|'..id..'|c_regenerateworld'); "
             "local ok,err=pcall(function() c_regenerateworld() end); "
-            "print('__MCP_RETURN__|'..id..'|'..tostring(ok)..'|'..tostring(err))"
+            f"print('{API_RETURN_MARKER}|'..id..'|'..tostring(ok)..'|'..tostring(err))"
         )
         self.send_lua(lua)
 
@@ -242,10 +296,10 @@ class DSTManager:
             self.pump_pty(0)
             lines, cursor = self._read_log_since(cursor)
             for line in lines:
-                if f"__MCP_BEGIN__|{command_id}" in line:
+                if f"{API_BEGIN_MARKER}|{command_id}" in line:
                     state["accepted"] = True
                     self._add_evidence(state, line)
-                elif f"__MCP_RETURN__|{command_id}|true" in line:
+                elif f"{API_RETURN_MARKER}|{command_id}|true" in line:
                     state["returned"] = True
                     self._add_evidence(state, line)
                 elif "World generated" in line:
@@ -273,7 +327,7 @@ class DSTManager:
             time.sleep(0.5)
 
         health = self.run_lua_with_marker(
-            "return print('__MCP_HEALTH__|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
+            f"return print('{API_HEALTH_MARKER}|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
             timeout=5,
         )
         state["pid_before"] = pid_before
@@ -533,6 +587,8 @@ class DSTRuntime:
             "shard_log": str(self.manager.shard_log),
             "latest_session": self.manager._latest_session_id(),
             "last_error": self.last_error,
+            "last_workshop_repair": getattr(self.manager, "last_workshop_repair", []),
+            "last_workshop_repair_error": getattr(self.manager, "last_workshop_repair_error", None),
             "started_at": self.started_at,
             "desired_running": self.desired_running,
             "lifecycle_state": self.lifecycle_state,
@@ -556,7 +612,11 @@ class DSTRuntime:
             self.log_cursor = self.manager._log_size()
             self.lifecycle_state = "starting"
             self.ready_session = None
-            self.manager.start()
+            try:
+                self.manager.start()
+            except Exception as exc:
+                self._record_start_exception(exc)
+                raise
             self.started_at = time.time()
 
     def start_dst(self) -> dict[str, Any]:
@@ -578,7 +638,11 @@ class DSTRuntime:
                 self.log_cursor = self.manager._log_size()
                 self.lifecycle_state = "starting"
                 self.ready_session = None
-                self.manager.start()
+                try:
+                    self.manager.start()
+                except Exception as exc:
+                    self._record_start_exception(exc)
+                    raise
                 self.started_at = time.time()
                 self.last_error = None
                 start_requested = True
@@ -619,7 +683,7 @@ class DSTRuntime:
         while time.time() < deadline:
             try:
                 last_probe = self.manager.run_lua_with_marker(
-                    "print('__MCP_READY__|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
+                    f"print('{API_READY_MARKER}|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
                     timeout=5,
                 )
                 if last_probe.get("returned"):
@@ -703,7 +767,7 @@ class DSTRuntime:
 
             if metadata.completion_strategy in {"marker_with_health", "world_reload"}:
                 result["health_probe"] = self.manager.run_lua_with_marker(
-                    "print('__MCP_HEALTH__|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
+                    f"print('{API_HEALTH_MARKER}|'..id..'|'..tostring(TheWorld ~= nil)..'|'..tostring(TheNet ~= nil))",
                     timeout=5,
                 )
                 result["completed"] = bool(result.get("completed") and result["health_probe"].get("returned"))
@@ -794,7 +858,7 @@ class DSTRuntime:
                         self.manager.cleanup_exited()
                         self.lifecycle_state = "starting" if self.desired_running else "stopped"
             except Exception as exc:
-                self.last_error = str(exc)
+                self._record_start_exception(exc)
                 try:
                     self.manager.terminate()
                 except Exception as stop_exc:
@@ -875,3 +939,11 @@ class DSTRuntime:
         self.last_command = command
         self.last_command_status = "completed" if result.get("completed", True) else "incomplete"
         self.last_command_finished_at = time.time()
+
+    def _record_start_exception(self, exc: Exception) -> None:
+        error_type = getattr(exc, "error_type", None)
+        if error_type:
+            text = str(exc)
+            self.last_error = text if text.startswith(f"{error_type}:") else f"{error_type}: {text}"
+        else:
+            self.last_error = str(exc)
