@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from urllib.parse import urlparse, urlunparse
 
 from dst_say_pal.agent.bus import AgentEventBus, EventPublishResult
+from dst_say_pal.agent.chat_events import RawChatLogClassifier
 from dst_say_pal.agent.context import redact_sensitive
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.events import ChatTriggeredEvent
@@ -91,7 +92,7 @@ class ChatTrigger:
                 raise
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    self.logger.warning("chat trigger disconnected from %s: %s", self.url, exc)
+                    self.logger.warning("chat trigger disconnected from %s: %s", self.url, redact_sensitive(str(exc)))
             finally:
                 if self._active_websocket is websocket:
                     self._active_websocket = None
@@ -180,44 +181,142 @@ class ChatEventSource:
         sleeper: AsyncSleeper = asyncio.sleep,
         logger: logging.Logger | None = None,
     ) -> None:
+        if initial_backoff_seconds <= 0:
+            raise ValueError("initial_backoff_seconds must be greater than zero")
+        if max_backoff_seconds < initial_backoff_seconds:
+            raise ValueError("max_backoff_seconds must be greater than or equal to initial_backoff_seconds")
+
         self.bus = bus
+        self.state = state
+        self.api_base_url = api_base_url
+        self.url = chat_websocket_url(api_base_url)
+        self.connector = connector or default_websocket_connector
+        self.initial_backoff_seconds = initial_backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+        self.sleeper = sleeper
         self.logger = logger or logging.getLogger("dst_say_pal.agent.triggers")
-        self.trigger = ChatTrigger(
-            api_base_url=api_base_url,
-            state=state,
-            connector=connector,
-            initial_backoff_seconds=initial_backoff_seconds,
-            max_backoff_seconds=max_backoff_seconds,
-            sleeper=sleeper,
-            logger=logger,
-        )
+        self._stop_event = asyncio.Event()
+        self._active_websocket: ChatWebSocket | None = None
 
     async def start(self) -> None:
-        await self.trigger.start(self._publish_candidate)
+        self._stop_event.clear()
+        backoff = self.initial_backoff_seconds
+        while not self._stop_event.is_set():
+            websocket: ChatWebSocket | None = None
+            try:
+                websocket = await self.connector(self.url)
+                self._active_websocket = websocket
+                self.logger.info(
+                    "agent chat event source connected",
+                    extra={
+                        "agent_event": "chat_event_source_connected",
+                        "payload": {"url": self.url},
+                    },
+                )
+                await self._receive_events(websocket)
+                backoff = self.initial_backoff_seconds
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self.logger.warning("chat event source disconnected from %s: %s", self.url, redact_sensitive(str(exc)))
+            finally:
+                if self._active_websocket is websocket:
+                    self._active_websocket = None
+                if websocket is not None:
+                    await self._close_websocket(websocket)
+
+            if not self._stop_event.is_set():
+                await self._sleep_until_reconnect(backoff)
+                backoff = min(self.max_backoff_seconds, backoff * 2)
 
     async def stop(self) -> None:
-        await self.trigger.stop()
+        self._stop_event.set()
+        websocket = self._active_websocket
+        if websocket is not None:
+            await self._close_websocket(websocket)
+
+    async def _receive_events(self, websocket: ChatWebSocket) -> None:
+        while not self._stop_event.is_set():
+            receive_task = asyncio.create_task(websocket.recv())
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {receive_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                if stop_task in done:
+                    if receive_task in done:
+                        with suppress(Exception):
+                            receive_task.result()
+                    return
+                raw_message = receive_task.result()
+            finally:
+                for task in (receive_task, stop_task):
+                    if not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+
+            agent_event = raw_chat_agent_event_from_websocket_message(raw_message)
+            if agent_event is None:
+                continue
+            await self._publish_agent_event(agent_event)
+
+    async def _sleep_until_reconnect(self, seconds: float) -> None:
+        sleep_task = asyncio.create_task(self.sleeper(seconds))
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            await asyncio.wait({sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleep_task, stop_task):
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+    async def _close_websocket(self, websocket: ChatWebSocket) -> None:
+        try:
+            await websocket.close()
+        except Exception:
+            self.logger.debug("chat websocket close failed", exc_info=True)
 
     async def _publish_candidate(self, event: ChatTriggeredEvent) -> EventPublishResult:
         agent_event = agent_event_from_chat_triggered_event(
             event,
-            metadata=self.trigger.metadata_for_event(event.event_id),
         )
-        result = await self.bus.publish(agent_event)
+        return await self._publish_agent_event(agent_event)
+
+    async def _publish_agent_event(self, agent_event: AgentEvent) -> EventPublishResult:
+        if self.state.has_processed(agent_event.event_id):
+            result = EventPublishResult(False, agent_event.event_id, "duplicate")
+        else:
+            result = await self.bus.publish(agent_event)
+        payload = redact_sensitive(
+            {
+                "event_id": agent_event.event_id,
+                "correlation_id": agent_event.correlation_id,
+                "event_type": agent_event.type,
+                "category": _agent_event_category(agent_event),
+                "player": agent_event.player,
+                "accepted": result.accepted,
+                "reason": result.reason,
+            }
+        )
         self.logger.info(
-            "agent chat event published",
+            "agent chat event published event_type=%s category=%s player=%s accepted=%s reason=%s",
+            payload["event_type"],
+            payload["category"],
+            payload["player"],
+            payload["accepted"],
+            payload["reason"],
             extra={
                 "agent_event": "chat_event_published",
-                "payload": redact_sensitive(
-                    {
-                        "event_id": agent_event.event_id,
-                        "correlation_id": agent_event.correlation_id,
-                        "event_type": agent_event.type,
-                        "player": agent_event.player,
-                        "accepted": result.accepted,
-                        "reason": result.reason,
-                    }
-                ),
+                "payload": payload,
             },
         )
         return result
@@ -290,6 +389,20 @@ def chat_agent_event_from_websocket_message(raw_message: str | bytes | Mapping[s
         cursor=cursor,
         payload=agent_payload,
     )
+
+
+def raw_chat_agent_event_from_websocket_message(raw_message: str | bytes | Mapping[str, Any]) -> AgentEvent | None:
+    payload = _decode_chat_payload(raw_message)
+    return RawChatLogClassifier().classify(payload)
+
+
+def _agent_event_category(event: AgentEvent) -> str | None:
+    category = event.payload.get("category")
+    if isinstance(category, str) and category:
+        return category
+    if event.type == CHAT_MESSAGE_EVENT:
+        return "player"
+    return None
 
 
 def chat_event_from_websocket_message(raw_message: str | bytes | Mapping[str, Any]) -> ChatTriggeredEvent:

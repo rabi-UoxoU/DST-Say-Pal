@@ -290,7 +290,13 @@ def test_chat_trigger_ignores_non_chat_raw_log_lines() -> None:
         websocket = FakeWebSocket(
             [
                 raw_chat_line("[00:00:01]: Registering master server", offset=10, detected_at=1.0),
-                raw_chat_line("[00:00:02]: [Say] Wendy: hello", offset=55, detected_at=2.0),
+                raw_chat_line("[00:00:02]: [Join Announcement] 東風谷夜喵", offset=55, detected_at=2.0),
+                raw_chat_line(
+                    "[00:00:03]: [Death Announcement] Wendy was killed by Pig Man...",
+                    offset=100,
+                    detected_at=3.0,
+                ),
+                raw_chat_line("[00:00:04]: [Say] Wendy: hello", offset=155, detected_at=4.0),
             ]
         )
         trigger = ChatTrigger(
@@ -311,6 +317,7 @@ def test_chat_trigger_ignores_non_chat_raw_log_lines() -> None:
 
     emitted = asyncio.run(run())
 
+    assert all(isinstance(event, ChatTriggeredEvent) for event in emitted)
     assert [(event.player, event.message) for event in emitted] == [("Wendy", "hello")]
 
 

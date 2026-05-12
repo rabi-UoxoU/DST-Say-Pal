@@ -443,7 +443,7 @@ def test_raw_log_websocket_routes_send_backlog_from_requested_offset(tmp_path: P
     runtime = FakeRuntime.instances[-1]
     runtime.manager.shard_log.parent.mkdir(parents=True, exist_ok=True)
     runtime.manager.shard_log.write_text("server line\n", encoding="utf-8")
-    runtime.manager.shard_chat_log.write_text("[Say] player: hello\n", encoding="utf-8")
+    runtime.manager.shard_chat_log.write_text("[Join Announcement] 東風谷夜喵\n", encoding="utf-8")
 
     with TestClient(app) as client:
         with client.websocket_connect("/server/stream/logs/server?offset=0") as websocket:
@@ -459,9 +459,16 @@ def test_raw_log_websocket_routes_send_backlog_from_requested_offset(tmp_path: P
 
     assert chat_payload["source"] == "server_chat_log"
     assert chat_payload["path"] == str(runtime.manager.shard_chat_log.resolve(strict=False))
-    assert chat_payload["line"] == "[Say] player: hello"
-    assert "message" not in chat_payload
-    assert "player" not in chat_payload
+    assert chat_payload["line"] == "[Join Announcement] 東風谷夜喵"
+    assert {
+        "message",
+        "player",
+        "category",
+        "tag",
+        "event_id",
+        "event_type",
+        "payload",
+    }.isdisjoint(chat_payload)
 
 
 def test_raw_log_websocket_without_offset_skips_existing_lines(tmp_path: Path) -> None:
@@ -739,7 +746,7 @@ def test_raw_log_http_routes_read_correct_server_and_chat_paths(tmp_path: Path, 
     runtime = FakeRuntime.instances[-1]
     runtime.manager.shard_log.parent.mkdir(parents=True, exist_ok=True)
     runtime.manager.shard_log.write_text("server line\n", encoding="utf-8")
-    runtime.manager.shard_chat_log.write_text("[Say] player: hello\n", encoding="utf-8")
+    runtime.manager.shard_chat_log.write_text("[Join Announcement] 東風谷夜喵\n", encoding="utf-8")
 
     with TestClient(app) as client:
         server_response = client.get("/server/logs/server")
@@ -755,9 +762,16 @@ def test_raw_log_http_routes_read_correct_server_and_chat_paths(tmp_path: Path, 
     chat_body = chat_response.json()
     assert chat_body["source"] == "server_chat_log"
     assert chat_body["path"] == str(runtime.manager.shard_chat_log.resolve(strict=False))
-    assert chat_body["lines"][0]["line"] == "[Say] player: hello"
-    assert "message" not in chat_body["lines"][0]
-    assert "player" not in chat_body["lines"][0]
+    assert chat_body["lines"][0]["line"] == "[Join Announcement] 東風谷夜喵"
+    assert {
+        "message",
+        "player",
+        "category",
+        "tag",
+        "event_id",
+        "event_type",
+        "payload",
+    }.isdisjoint(chat_body["lines"][0])
 
 
 def test_raw_log_http_route_supports_offset_resume(tmp_path: Path, fake_runtime) -> None:

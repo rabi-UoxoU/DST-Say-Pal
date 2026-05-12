@@ -34,10 +34,11 @@ from dst_say_pal.control_client import ControlClient
 
 
 LOGGER_NAME = "dst_say_pal.agent"
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 
 def configure_logging() -> logging.Logger:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, stream=sys.stderr)
     return logging.getLogger(LOGGER_NAME)
 
 

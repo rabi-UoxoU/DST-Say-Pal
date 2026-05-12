@@ -11,6 +11,12 @@ from dst_say_pal.agent.events import CandidateEvent, ChatTriggeredEvent, Periodi
 
 
 CHAT_MESSAGE_EVENT = "chat.message"
+SYSTEM_CHAT_EVENT_PREFIX = "chat.system"
+SYSTEM_CHAT_JOIN_EVENT = "chat.system.join"
+SYSTEM_CHAT_LEAVE_EVENT = "chat.system.leave"
+SYSTEM_CHAT_DEATH_EVENT = "chat.system.death"
+SYSTEM_CHAT_SKIN_EVENT = "chat.system.skin"
+SYSTEM_CHAT_UNCATEGORIZED_EVENT = "chat.system.uncategorized"
 SERVER_LOG_MESSAGE_EVENT = "server_log.message"
 SERVER_LOG_CONDITION_EVENT = "server_log.condition"
 OBSERVATION_CONDITION_EVENT = "observation.condition"

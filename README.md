@@ -134,7 +134,17 @@ uv run dst-say-pal-agent --enable-event-bus --event-queue-size 200 --event-overf
 
 `run` 是默认模式，用于 long-running Agent Host 编排。未启用 Event Bus 时，它保持兼容的候选事件 pipeline：从 API raw chat log stream 和可选 periodic observation 触发事件，经过 Agent policy、decision provider 和 executor boundary 后才会调用已批准的 MCP-equivalent 动作。
 
-启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会订阅 `/server/stream/logs/chat` 的原始 `server_chat_log.txt` 行流，并在 Agent Host 内解析为 `chat.message` Agent Event；server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
+启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会订阅 `/server/stream/logs/chat` 的原始 `server_chat_log.txt` 行流，并在 Agent Host 内解析为 Agent Event；server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
+
+Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知系统聊天公告解析为 `chat.system.*` 事件族：
+
+- `chat.system.join`
+- `chat.system.leave`
+- `chat.system.death`
+- `chat.system.skin`
+- `chat.system.uncategorized`
+
+未匹配玩家聊天或已知系统公告的 raw chat log 行会作为 `chat.system.uncategorized` 下发；Agent Host 不对这些 raw line 做噪声、无关或空行判断。插件可以订阅 `chat.system.*` 接收所有系统聊天事件，也可以订阅 `chat.system.join`、`chat.system.leave`、`chat.system.death`、`chat.system.skin` 或 `chat.system.uncategorized` 等具体事件类型。默认 chat command rules 仍只处理 `chat.message`，不会处理系统聊天事件。
 
 插件分两类：
 
@@ -214,7 +224,7 @@ HTTP API 暴露以下接口：
 - `WS /server/stream/logs/server`
 - `WS /server/stream/logs/chat`
 
-事实状态和事件通过 API 的 admin、server status、job 和 raw log endpoints 向外流出。API 不提供解析后的 chat event endpoint；Agent Host 从 raw chat log stream 中解析聊天事件。会修改服务器状态的操作由 API runtime boundary 排队或执行。
+事实状态和事件通过 API 的 admin、server status、job 和 raw log endpoints 向外流出。Raw chat log API 只返回或推送原始日志行，不解析聊天内容，也不提供解析后的 chat event endpoint；系统聊天事件解析发生在 Agent Host 的 Event Bus 聊天源中。会修改服务器状态的操作由 API runtime boundary 排队或执行。
 
 ## 开发
 

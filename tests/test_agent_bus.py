@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from typing import Any
 
 from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverflowPolicy
-from dst_say_pal.agent.event_model import AgentEvent
+from dst_say_pal.agent.event_model import AgentEvent, TRUNCATION_MARKER
 from dst_say_pal.agent.executor import FakeMCPActionExecutor
 from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
 from dst_say_pal.agent.plugins import AuditOnly, EmitEvent, NoAction, PluginContext, ProposedAction
@@ -338,6 +339,24 @@ def test_no_action_and_audit_only_do_not_call_executor() -> None:
     assert metrics["executed"] == 0
     plugin_audits = [record.outcome for record in state.audit_log if record.stage == "plugin_dispatch"]
     assert [audit["result"]["result_type"] for audit in plugin_audits] == ["no_action", "audit_only"]
+
+
+def test_audit_only_payload_bounds_raw_line_before_audit_storage() -> None:
+    async def scenario() -> InMemoryAgentState:
+        state = InMemoryAgentState()
+        plugin = RecordingPlugin(result=AuditOnly(payload={"line": "x" * 800, "raw_log": "token=abc123"}))
+        bus = AgentEventBus(plugins=(plugin,), state=state)
+        await bus.start()
+        await bus.publish(make_event("event-1"))
+        await bus.shutdown()
+        return state
+
+    state = run(scenario())
+
+    audit_payload = json.dumps([record.outcome for record in state.audit_log], sort_keys=True)
+    assert TRUNCATION_MARKER in audit_payload
+    assert "x" * 650 not in audit_payload
+    assert "token=abc123" not in audit_payload
 
 
 def test_event_bus_logs_plugin_dispatch_and_action_outcome_without_sensitive_payload(caplog) -> None:

@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-from dst_say_pal.agent.event_model import AgentEvent
+from dst_say_pal.agent.event_model import (
+    CHAT_MESSAGE_EVENT,
+    SYSTEM_CHAT_DEATH_EVENT,
+    SYSTEM_CHAT_EVENT_PREFIX,
+    SYSTEM_CHAT_JOIN_EVENT,
+    SYSTEM_CHAT_SKIN_EVENT,
+    SYSTEM_CHAT_UNCATEGORIZED_EVENT,
+    AgentEvent,
+)
 from dst_say_pal.agent.plugins import (
     AuditOnly,
     EmitEvent,
@@ -10,10 +18,19 @@ from dst_say_pal.agent.plugins import (
     NoAction,
     PluginContext,
     ProposedAction,
+    plugin_subscribes_to,
     serialize_plugin_result,
     subscriptions_match,
     validate_plugin_result,
 )
+
+
+class _Plugin:
+    name = "test-plugin"
+    subscriptions: frozenset[str]
+
+    def __init__(self, subscriptions: frozenset[str]) -> None:
+        self.subscriptions = subscriptions
 
 
 def test_plugin_context_serializes_without_executor_boundary() -> None:
@@ -39,6 +56,24 @@ def test_subscriptions_match_exact_source_wildcard_and_global_wildcard() -> None
     assert subscriptions_match(frozenset({"server_log.*"}), "server_log.condition")
     assert subscriptions_match(frozenset({"*"}), "internal.diagnostic")
     assert not subscriptions_match(frozenset({"chat.message"}), "server_log.condition")
+
+
+def test_system_chat_subscription_matches_only_system_chat_events() -> None:
+    system_events = (
+        SYSTEM_CHAT_JOIN_EVENT,
+        SYSTEM_CHAT_DEATH_EVENT,
+        SYSTEM_CHAT_SKIN_EVENT,
+        SYSTEM_CHAT_UNCATEGORIZED_EVENT,
+    )
+    plugin = _Plugin(frozenset({f"{SYSTEM_CHAT_EVENT_PREFIX}.*"}))
+
+    for event_type in system_events:
+        assert subscriptions_match(frozenset({f"{SYSTEM_CHAT_EVENT_PREFIX}.*"}), event_type)
+        assert plugin_subscribes_to(plugin, event_type)
+        assert not subscriptions_match(frozenset({CHAT_MESSAGE_EVENT}), event_type)
+
+    assert not subscriptions_match(frozenset({f"{SYSTEM_CHAT_EVENT_PREFIX}.*"}), CHAT_MESSAGE_EVENT)
+    assert not plugin_subscribes_to(plugin, CHAT_MESSAGE_EVENT)
 
 
 def test_no_action_validation_and_serialization() -> None:

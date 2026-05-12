@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.config import AgentHostConfig
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.host import AgentHost
-from dst_say_pal.agent.runner import build_long_running_host, main
+from dst_say_pal.agent.runner import LOG_FORMAT, build_long_running_host, configure_logging, main
 from dst_say_pal.agent.state import InMemoryAgentState
 
 
@@ -37,6 +38,22 @@ class FakeEventSource:
         self.stopped = True
         if self._stop_event is not None:
             self._stop_event.set()
+
+
+def test_agent_configure_logging_uses_readable_terminal_format(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_basic_config(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(logging, "basicConfig", fake_basic_config)
+
+    logger = configure_logging()
+
+    assert logger.name == "dst_say_pal.agent"
+    assert captured["level"] == logging.INFO
+    assert captured["format"] == LOG_FORMAT
+    assert LOG_FORMAT == "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 
 def test_agent_host_owns_event_bus_lifecycle_and_status_metrics() -> None:

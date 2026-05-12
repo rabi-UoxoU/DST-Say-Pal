@@ -470,14 +470,19 @@ class AgentEventBus:
             )
 
     def _log_info(self, event_name: str, event: AgentEvent, payload: Mapping[str, Any]) -> None:
+        redacted_payload = redact_sensitive(payload)
         self.logger.info(
-            "agent event bus %s",
+            "agent event bus %s event_type=%s plugin=%s action=%s",
             event_name,
+            event.type,
+            redacted_payload.get("plugin_name"),
+            redacted_payload.get("action_name"),
             extra={
                 "agent_event": event_name,
                 "correlation_id": event.correlation_id,
                 "event_id": event.event_id,
-                "payload": redact_sensitive(payload),
+                "event_type": event.type,
+                "payload": redacted_payload,
             },
         )
 
