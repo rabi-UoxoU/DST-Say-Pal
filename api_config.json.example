@@ -1,6 +1,6 @@
 {
   "install_dir": "~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server",
-  "steam_dir": "~/.local/share/Steam",
+  "steamcmd_dir": "~/.local/share/Steam/steamcmd",
   "klei_dir": "~/.klei/DoNotStarveTogether",
   "cluster": "Cluster_1",
   "shard": "Master",

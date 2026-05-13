@@ -36,13 +36,13 @@ class DSTManager:
         cluster: str,
         shard: str,
         shutdown_hup_delay: float = 5.0,
-        steam_dir: Path | None = None,
+        steamcmd_dir: Path | None = None,
         fix_server_workshop: bool = True,
         setup_mods: bool = True,
     ) -> None:
         self.install_dir = install_dir.resolve()
         self.klei_dir = klei_dir.expanduser().resolve()
-        self.steam_dir = (steam_dir or Path("~/.local/share/Steam")).expanduser().resolve()
+        self.steamcmd_dir = (steamcmd_dir or Path("~/.local/share/Steam/steamcmd")).expanduser().resolve()
         self.cluster = cluster
         self.shard = shard
         self.shutdown_hup_delay = shutdown_hup_delay
@@ -92,7 +92,7 @@ class DSTManager:
         self.cleanup_exited()
         if self.fix_server_workshop:
             try:
-                results = repair_workshop_steamclient(self.steam_dir, self.install_dir)
+                results = repair_workshop_steamclient(self.steamcmd_dir, self.install_dir)
             except WorkshopRepairError as exc:
                 self.last_workshop_repair_error = exc.to_dict()
                 print(

@@ -20,7 +20,7 @@ _ENV_TO_FIELD = {
     f"{ENV_PREFIX}HOST": "host",
     f"{ENV_PREFIX}PORT": "port",
     f"{ENV_PREFIX}AUTO_START_SERVER": "auto_start_server",
-    f"{ENV_PREFIX}STEAM_DIR": "steam_dir",
+    f"{ENV_PREFIX}STEAMCMD_DIR": "steamcmd_dir",
     f"{ENV_PREFIX}FIX_SERVER_WORKSHOP": "fix_server_workshop",
     f"{ENV_PREFIX}SETUP_MODS": "setup_mods",
 }
@@ -28,14 +28,14 @@ _ENV_TO_FIELD = {
 
 @dataclass(frozen=True)
 class DSTApiConfig:
-    install_dir: Path = PROJECT_ROOT / "runtime" / "server"
+    install_dir: Path = Path("~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server")
     klei_dir: Path = PROJECT_ROOT / "runtime" / "data"
     cluster: str = "Cluster_1"
     shard: str = "Master"
     host: str = "127.0.0.1"
     port: int = 8765
     auto_start_server: bool = True
-    steam_dir: Path = Path("~/.local/share/Steam")
+    steamcmd_dir: Path = Path("~/.local/share/Steam/steamcmd")
     fix_server_workshop: bool = True
     setup_mods: bool = True
 
@@ -44,7 +44,7 @@ class DSTApiConfig:
             self,
             install_dir=self.install_dir.expanduser().resolve(),
             klei_dir=self.klei_dir.expanduser().resolve(),
-            steam_dir=self.steam_dir.expanduser().resolve(),
+            steamcmd_dir=self.steamcmd_dir.expanduser().resolve(),
         )
 
 
@@ -76,12 +76,17 @@ def _load_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
 
 def _coerce_config(data: dict[str, Any]) -> DSTApiConfig:
     coerced = dict(data)
+    allowed_fields = DSTApiConfig.__dataclass_fields__
+    unknown_fields = set(coerced) - set(allowed_fields)
+    if unknown_fields:
+        unknown = ", ".join(sorted(unknown_fields))
+        raise ValueError(f"unknown config field(s): {unknown}")
     if "install_dir" in coerced:
         coerced["install_dir"] = Path(coerced["install_dir"])
     if "klei_dir" in coerced:
         coerced["klei_dir"] = Path(coerced["klei_dir"])
-    if "steam_dir" in coerced:
-        coerced["steam_dir"] = Path(coerced["steam_dir"])
+    if "steamcmd_dir" in coerced:
+        coerced["steamcmd_dir"] = Path(coerced["steamcmd_dir"])
     if "port" in coerced:
         coerced["port"] = _coerce_port(coerced["port"])
     if "auto_start_server" in coerced:

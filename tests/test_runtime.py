@@ -127,6 +127,7 @@ def test_dst_manager_exposes_separate_shard_chat_log_path(tmp_path) -> None:
 
     assert manager.shard_log == tmp_path / "klei" / "Cluster_1" / "Master" / "server_log.txt"
     assert manager.shard_chat_log == tmp_path / "klei" / "Cluster_1" / "Master" / "server_chat_log.txt"
+    assert manager.steamcmd_dir == (Path.home() / ".local" / "share" / "Steam" / "steamcmd").resolve()
 
 
 def _install_layout(tmp_path: Path) -> tuple[Path, Path]:
@@ -145,7 +146,7 @@ def _manager_for_start(tmp_path: Path, **kwargs: object) -> DSTManager:
         klei_dir=klei_dir,
         cluster="Cluster_1",
         shard="Master",
-        steam_dir=tmp_path / "steam",
+        steamcmd_dir=tmp_path / "steam" / "steamcmd",
         **kwargs,
     )
 
@@ -193,8 +194,8 @@ def test_start_repairs_workshop_before_setup_mods_and_spawn(tmp_path, monkeypatc
     (manager.shard_dir / "modoverrides.lua").write_text('return { ["workshop-123"] = {} }', encoding="utf-8")
     events: list[str] = []
 
-    def fake_repair(steam_dir: Path, install_dir: Path) -> tuple[object, ...]:
-        assert steam_dir == tmp_path / "steam"
+    def fake_repair(steamcmd_dir: Path, install_dir: Path) -> tuple[object, ...]:
+        assert steamcmd_dir == tmp_path / "steam" / "steamcmd"
         assert install_dir == tmp_path / "server"
         events.append("repair")
         return ()
@@ -218,6 +219,63 @@ def test_start_repairs_workshop_before_setup_mods_and_spawn(tmp_path, monkeypatc
     manager._close_pty()
 
 
+def test_start_passes_package_manager_default_steamcmd_dir_to_workshop_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir, klei_dir = _install_layout(tmp_path)
+    manager = DSTManager(
+        install_dir=install_dir,
+        klei_dir=klei_dir,
+        cluster="Cluster_1",
+        shard="Master",
+        setup_mods=False,
+    )
+    events: list[str] = []
+
+    def fake_repair(steamcmd_dir: Path, install_dir_arg: Path) -> tuple[object, ...]:
+        assert steamcmd_dir == (Path.home() / ".local" / "share" / "Steam" / "steamcmd").resolve()
+        assert install_dir_arg == install_dir
+        events.append("repair")
+        return ()
+
+    monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fake_repair)
+    _patch_spawn(monkeypatch, events)
+
+    manager.start()
+
+    assert events == ["repair", "spawn"]
+    manager._close_pty()
+
+
+def test_start_passes_standalone_steamcmd_dir_to_workshop_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir, klei_dir = _install_layout(tmp_path)
+    manager = DSTManager(
+        install_dir=install_dir,
+        klei_dir=klei_dir,
+        cluster="Cluster_1",
+        shard="Master",
+        steamcmd_dir=Path("/home/steam/steamcmd-standalone"),
+        setup_mods=False,
+    )
+    events: list[str] = []
+
+    def fake_repair(steamcmd_dir: Path, install_dir_arg: Path) -> tuple[object, ...]:
+        assert steamcmd_dir == Path("/home/steam/steamcmd-standalone").resolve()
+        assert install_dir_arg == install_dir
+        events.append("repair")
+        return ()
+
+    monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fake_repair)
+    _patch_spawn(monkeypatch, events)
+
+    manager.start()
+
+    assert events == ["repair", "spawn"]
+    manager._close_pty()
+
+
 def test_start_repair_failure_does_not_spawn(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _manager_for_start(tmp_path)
     events: list[str] = []
@@ -228,7 +286,7 @@ def test_start_repair_failure_does_not_spawn(tmp_path, monkeypatch: pytest.Monke
         message="source steamclient.so is missing",
     )
 
-    def fake_repair(_steam_dir: Path, _install_dir: Path) -> tuple[object, ...]:
+    def fake_repair(_steamcmd_dir: Path, _install_dir: Path) -> tuple[object, ...]:
         events.append("repair")
         raise error
 
@@ -247,7 +305,7 @@ def test_start_with_fix_server_workshop_false_does_not_access_steamclient(tmp_pa
     manager = _manager_for_start(tmp_path, fix_server_workshop=False)
     events: list[str] = []
 
-    def fail_repair(_steam_dir: Path, _install_dir: Path) -> tuple[object, ...]:
+    def fail_repair(_steamcmd_dir: Path, _install_dir: Path) -> tuple[object, ...]:
         raise AssertionError("repair should not be called")
 
     monkeypatch.setattr(runtime_module, "repair_workshop_steamclient", fail_repair)

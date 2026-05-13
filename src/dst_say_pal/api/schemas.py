@@ -47,3 +47,11 @@ class StopRequest(BaseModel):
     @property
     def effective_grace_timeout(self) -> float:
         return self.grace_timeout if self.grace_timeout is not None else (self.timeout or 300.0)
+
+
+class ServerVersionResponse(BaseModel):
+    app_id: str
+    build_id: str
+    install_dir: str
+    manifest_path: str
+    installationLayout: str

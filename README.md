@@ -31,7 +31,7 @@ uv run dst-say-pal-api serve --config dst_say_pal_api.json
 ```json
 {
   "install_dir": "~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server",
-  "steam_dir": "~/.local/share/Steam",
+  "steamcmd_dir": "~/.local/share/Steam/steamcmd",
   "klei_dir": "~/.klei/DoNotStarveTogether",
   "cluster": "Cluster_1",
   "shard": "Master",
@@ -45,8 +45,8 @@ uv run dst-say-pal-api serve --config dst_say_pal_api.json
 
 字段说明：
 
-- `install_dir`：DST dedicated server 安装目录。
-- `steam_dir`：Steam 根目录，默认 `~/.local/share/Steam`。API 会在该目录下查找 `steamcmd/steamcmd.sh`。
+- `install_dir`：DST dedicated server 安装目录，默认 `~/.local/share/Steam/steamapps/common/Don't Starve Together Dedicated Server`。
+- `steamcmd_dir`：SteamCMD 目录，默认 `~/.local/share/Steam/steamcmd`。API 会在该目录下查找 `steamcmd.sh`，并从 `linux64/steamclient.so` 和 `linux32/steamclient.so` 修复 Workshop 依赖。包管理器版 Steam 通常使用默认路径；独立 SteamCMD 可设为类似 `/home/steam/steamcmd-standalone`。
 - `klei_dir`：包含 cluster 数据的 Klei 数据目录。
 - `cluster`：`klei_dir` 下的 cluster 目录名。
 - `shard`：shard 名称，通常是 `Master` 或 `Caves`。
@@ -66,7 +66,7 @@ DST_SAY_PAL_SHARD=Master
 DST_SAY_PAL_HOST=127.0.0.1
 DST_SAY_PAL_PORT=8765
 DST_SAY_PAL_AUTO_START_SERVER=true
-DST_SAY_PAL_STEAM_DIR=/srv/steam
+DST_SAY_PAL_STEAMCMD_DIR=/home/steam/steamcmd-standalone
 DST_SAY_PAL_FIX_SERVER_WORKSHOP=true
 DST_SAY_PAL_SETUP_MODS=true
 ```
@@ -95,8 +95,15 @@ uv run dst-say-pal-api serve \
   --port 8765 \
   --cluster Cluster_1 \
   --shard Master \
-  --steam-dir ~/.local/share/Steam
+  --steamcmd-dir ~/.local/share/Steam/steamcmd
 ```
+
+安装维护接口会根据 `install_dir` 判断安装布局：
+
+- 如果 `${install_dir}/steamapps/appmanifest_343050.acf` 存在，视为 `forced_install`，更新时会传入 `+force_install_dir <install_dir>`。
+- 如果 `install_dir` 位于 `steamapps/common` 下，视为 `steam_default_library`，更新时不传入 `+force_install_dir`。
+- 如果不属于默认库布局且 manifest 尚不存在，更新时视为 `forced_install_target`，会传入 `+force_install_dir <install_dir>`。
+- `GET /admin/server-version` 只读取上述 manifest 位置，不会从 `steamcmd_dir` 或其他 Steam library root fallback。
 
 如果只启动 API 控制面而不立即启动 DST Server：
 
@@ -212,6 +219,7 @@ HTTP API 暴露以下接口：
 
 - `GET /admin/health`
 - `POST /admin/reload`
+- `GET /admin/server-version`
 - `POST /admin/update-server`
 - `GET /server/status`
 - `POST /server/start`
@@ -234,7 +242,11 @@ HTTP API 暴露以下接口：
 
 事实状态和事件通过 API 的 admin、server status、job 和 raw log endpoints 向外流出。Raw chat log API 只返回或推送原始日志行，不解析聊天内容，也不提供解析后的 chat event endpoint；系统聊天事件解析发生在 Agent Host 的 Event Bus 聊天源中。会修改服务器状态的操作由 API runtime boundary 排队或执行。
 
-`POST /admin/update-server` 用固定 Steam app id `343050` 更新 DST Dedicated Server。该接口不接受 app id、credentials、命令或 shell 片段；调用时 DST Server 必须处于 `stopped` 状态，否则返回 `409 server_not_stopped`。API 使用 `${steam_dir}/steamcmd/steamcmd.sh +login anonymous +app_update 343050 +quit`，并通过 `${install_dir}/.dst-say-pal-update.lock` 获取安装目录级文件锁，避免同一安装目录并发更新。HTTP 响应中的 `output_tail` 是过滤后的限长诊断输出，会移除高频 SteamCMD 进度行；完整 SteamCMD 输出会写入 API 进程控制台并逐行带 `DEBUG:` 前缀。
+`GET /admin/server-version` 读取本地 DST Dedicated Server manifest 并返回 `app_id`、`build_id`、`install_dir`、`manifest_path` 和 `installationLayout`。manifest 缺失或无效时返回稳定错误；与维护操作竞争时返回 `423 Locked`。
+
+`POST /admin/update-server` 用固定 Steam app id `343050` 更新 DST Dedicated Server。该接口不接受 app id、credentials、命令或 shell 片段；调用时 DST Server 必须处于 `stopped` 状态，否则返回 `409 server_not_stopped`。API 使用 `${steamcmd_dir}/steamcmd.sh` 运行 `+login anonymous +app_update 343050 +quit`，必要时在 `+login anonymous` 前加入 `+force_install_dir <install_dir>`。响应包含 `installationLayout`、`forceInstallDirIncluded`、`steamcmd_dir` 和 `lock_paths`；`lock_paths` 包含 `steamcmd_dir` 与 `install_dir` 对应的维护锁路径。HTTP 响应中的 `output_tail` 是过滤后的限长诊断输出，会移除高频 SteamCMD 进度行；完整 SteamCMD 输出会写入 API 进程控制台并逐行带 `DEBUG:` 前缀。
+
+维护锁冲突使用 `423 Locked`。响应体的 `detail` 包含 `type: "resource_locked"`、`locked_resource`、`retryable: true`、`retry_after_seconds`、`lock_path` 和 `message`；HTTP 头会设置 `Retry-After`，客户端应在该时间后重试。
 
 API 转发 DST Server console output 和 SteamCMD output 到控制台时使用 `DEBUG:` 前缀，以便和 API 自身的 `INFO:` access log 区分。该前缀不写入 DST raw log 文件，也不会出现在 HTTP `output_tail` 字段中。
 

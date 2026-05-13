@@ -17,7 +17,18 @@ from fastapi.responses import JSONResponse
 
 from dst_say_pal.config import DSTApiConfig, load_config
 from dst_say_pal.log_stream import RawLogEventHub, RawLogReadResponse, RawLogSource, RawLogTailer, read_raw_log
-from dst_say_pal.maintenance import UpdateServerLockError, WorkshopRepairError, acquire_update_server_lock
+from dst_say_pal.maintenance import (
+    DST_DEDICATED_SERVER_APP_ID,
+    InstallationLayout,
+    MaintenanceLockError,
+    ServerManifestError,
+    WorkshopRepairError,
+    acquire_installation_maintenance_locks,
+    maintenance_lock_path,
+    parse_server_manifest_build_id,
+    resolve_server_version_installation_layout,
+    resolve_update_server_installation_layout,
+)
 from dst_say_pal.runtime import DSTManager, DSTRuntime, ServerUnavailableError
 
 from .schemas import (
@@ -27,6 +38,7 @@ from .schemas import (
     CountTagRequest,
     RegenerateWorldRequest,
     RollbackRequest,
+    ServerVersionResponse,
     SkipRequest,
     StopRequest,
 )
@@ -51,7 +63,7 @@ class APIConfigRuntime:
 
 
 API_RESTART_FIELDS = {"host", "port"}
-SERVER_RESTART_FIELDS = {"install_dir", "klei_dir", "cluster", "shard", "steam_dir"}
+SERVER_RESTART_FIELDS = {"install_dir", "klei_dir", "cluster", "shard", "steamcmd_dir"}
 RUNTIME_APPLIED_FIELDS = {"auto_start_server", "fix_server_workshop", "setup_mods"}
 
 
@@ -66,7 +78,7 @@ def create_app(
         klei_dir=config.klei_dir,
         cluster=config.cluster,
         shard=config.shard,
-        steam_dir=config.steam_dir,
+        steamcmd_dir=config.steamcmd_dir,
         fix_server_workshop=config.fix_server_workshop,
         setup_mods=config.setup_mods,
     )
@@ -221,7 +233,7 @@ def create_app(
             )
 
         config_runtime: APIConfigRuntime = app.state.config_runtime
-        steamcmd_dir = config_runtime.effective.steam_dir / "steamcmd"
+        steamcmd_dir = config_runtime.effective.steamcmd_dir
         steamcmd_path = steamcmd_dir / "steamcmd.sh"
         if not steamcmd_path.exists():
             raise HTTPException(
@@ -242,9 +254,25 @@ def create_app(
                 },
             )
 
+        install_dir = runtime.manager.install_dir
+        layout_info = resolve_update_server_installation_layout(install_dir)
+        lock_paths = {
+            "steamcmd_dir": str(maintenance_lock_path("steamcmd_dir", steamcmd_dir)),
+            "install_dir": str(maintenance_lock_path("install_dir", install_dir)),
+        }
+        update_context = {
+            "installationLayout": layout_info.layout.value,
+            "forceInstallDirIncluded": layout_info.force_install_dir,
+            "steamcmd_dir": str(steamcmd_dir),
+            "lock_paths": lock_paths,
+        }
+        argv = [str(steamcmd_path)]
+        if layout_info.force_install_dir:
+            argv.extend(["+force_install_dir", str(install_dir)])
+        argv.extend(["+login", "anonymous", "+app_update", UPDATE_SERVER_APP_ID, "+quit"])
+
         try:
-            with acquire_update_server_lock(runtime.manager.install_dir) as update_lock:
-                argv = [str(steamcmd_path), "+login", "anonymous", "+app_update", UPDATE_SERVER_APP_ID, "+quit"]
+            with acquire_installation_maintenance_locks(steamcmd_dir, install_dir) as locks:
                 try:
                     completed = subprocess.run(
                         argv,
@@ -265,7 +293,8 @@ def create_app(
                             "message": "SteamCMD update-server timed out.",
                             "app_id": UPDATE_SERVER_APP_ID,
                             "output_tail": output,
-                            "lock_path": str(update_lock.lock_path),
+                            "lock_paths": {resource: str(path) for resource, path in locks.lock_paths.items()},
+                            **update_context,
                         },
                     ) from exc
                 _write_steamcmd_output_to_console(completed.stdout or "")
@@ -276,17 +305,12 @@ def create_app(
                     "exit_code": completed.returncode,
                     "app_id": UPDATE_SERVER_APP_ID,
                     "output_tail": output_tail,
-                    "lock_path": str(update_lock.lock_path),
+                    "lock_path": str(locks.install_lock.lock_path),
+                    "lock_paths": {resource: str(path) for resource, path in locks.lock_paths.items()},
+                    **update_context,
                 }
-        except UpdateServerLockError as exc:
-            raise HTTPException(
-                status_code=HTTPStatus.CONFLICT,
-                detail={
-                    "error": exc.error_type,
-                    "message": exc.reason,
-                    "lock_path": str(exc.lock_path),
-                },
-            ) from exc
+        except MaintenanceLockError as exc:
+            raise _locked_http_exception(exc) from exc
 
         if result["exit_code"] != 0:
             raise HTTPException(
@@ -298,6 +322,52 @@ def create_app(
                 },
             )
         return result
+
+    @app.get("/admin/server-version", response_model=ServerVersionResponse)
+    def server_version() -> dict[str, Any]:
+        config_runtime: APIConfigRuntime = app.state.config_runtime
+        steamcmd_dir = config_runtime.effective.steamcmd_dir or runtime.manager.steamcmd_dir
+        install_dir = runtime.manager.install_dir
+
+        try:
+            with acquire_installation_maintenance_locks(steamcmd_dir, install_dir):
+                layout_info = resolve_server_version_installation_layout(install_dir)
+                if layout_info.manifest_path is None:
+                    raise HTTPException(
+                        status_code=HTTPStatus.NOT_FOUND,
+                        detail={
+                            "error": "server_manifest_not_found",
+                            "message": "DST Server app manifest was not found for the configured install directory.",
+                            "app_id": DST_DEDICATED_SERVER_APP_ID,
+                            "install_dir": str(layout_info.install_dir),
+                            "installationLayout": InstallationLayout.UNKNOWN.value,
+                        },
+                    )
+
+                try:
+                    build_id = parse_server_manifest_build_id(layout_info.manifest_path)
+                except ServerManifestError as exc:
+                    raise HTTPException(
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                        detail={
+                            "error": exc.error_type,
+                            "message": exc.message,
+                            "app_id": DST_DEDICATED_SERVER_APP_ID,
+                            "install_dir": str(layout_info.install_dir),
+                            "manifest_path": str(layout_info.manifest_path),
+                            "installationLayout": layout_info.layout.value,
+                        },
+                    ) from exc
+        except MaintenanceLockError as exc:
+            raise _locked_http_exception(exc) from exc
+
+        return {
+            "app_id": DST_DEDICATED_SERVER_APP_ID,
+            "build_id": build_id,
+            "install_dir": str(layout_info.install_dir),
+            "manifest_path": str(layout_info.manifest_path),
+            "installationLayout": layout_info.layout.value,
+        }
 
     @app.get("/server/status")
     def status() -> dict[str, Any]:
@@ -463,6 +533,21 @@ def _serialize_config_value(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     return value
+
+
+def _locked_http_exception(exc: MaintenanceLockError) -> HTTPException:
+    return HTTPException(
+        status_code=HTTPStatus.LOCKED,
+        detail={
+            "error": exc.error_type,
+            "locked_resource": exc.resource,
+            "retryable": exc.retryable,
+            "retry_after_seconds": exc.retry_after_seconds,
+            "lock_path": str(exc.lock_path),
+            "message": exc.message,
+        },
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
 
 
 def _apply_auto_start_reload(runtime: DSTRuntime, previous: bool, loaded: bool) -> bool:

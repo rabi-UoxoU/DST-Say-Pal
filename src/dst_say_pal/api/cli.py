@@ -20,7 +20,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--port", type=int)
     serve.add_argument("--install-dir", type=Path)
     serve.add_argument("--klei-dir", type=Path)
-    serve.add_argument("--steam-dir", type=Path)
+    serve.add_argument("--steamcmd-dir", type=Path)
     serve.add_argument("--cluster")
     serve.add_argument("--shard")
     auto_start = serve.add_mutually_exclusive_group()
@@ -40,7 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "port": args.port,
             "install_dir": args.install_dir,
             "klei_dir": args.klei_dir,
-            "steam_dir": args.steam_dir,
+            "steamcmd_dir": args.steamcmd_dir,
             "cluster": args.cluster,
             "shard": args.shard,
             "auto_start_server": args.auto_start_server,
