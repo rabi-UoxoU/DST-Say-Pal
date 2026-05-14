@@ -28,6 +28,7 @@ class FakeControlClient:
         update_results: list[object] | None = None,
         stop_results: list[object] | None = None,
         start_results: list[object] | None = None,
+        announce_results: list[object] | None = None,
         error: Exception | None = None,
         announce_error: Exception | None = None,
     ) -> None:
@@ -36,6 +37,7 @@ class FakeControlClient:
         self.update_results = update_results or []
         self.stop_results = stop_results or []
         self.start_results = start_results or []
+        self.announce_results = announce_results or []
         self.error = error
         self.announce_error = announce_error
         self.server_version_calls = 0
@@ -80,6 +82,12 @@ class FakeControlClient:
         )
         if self.announce_error is not None:
             raise self.announce_error
+        if self.announce_results:
+            value = self.announce_results.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            if isinstance(value, dict):
+                return value
         return {"body": {"announced": True}}
 
     def status(self) -> dict[str, Any]:
@@ -423,7 +431,7 @@ def test_local_version_failure_records_diagnostic_without_outdated() -> None:
 
 
 def test_outdated_stops_online_polling_and_reconciles_manual_update() -> None:
-    client = FakeControlClient(["100", "150", "200"], status_states=["running"])
+    client = FakeControlClient(["100", "150", "200"], status_states=["ready"])
     plugin, online, client, events = make_plugin(online_builds=["200"], client=client)
 
     run(plugin.check_once())
@@ -449,9 +457,9 @@ def test_outdated_stops_online_polling_and_reconciles_manual_update() -> None:
     assert plugin.status().details["local_build_id"] == "200"
 
 
-def test_when_stopped_announces_when_server_is_started() -> None:
+def test_when_stopped_announces_when_server_is_ready() -> None:
     clock = ManualClock()
-    client = FakeControlClient(["100", "100", "100"], status_states=["started", "running"])
+    client = FakeControlClient(["100", "100", "100"], status_states=["ready", "ready"])
     plugin, online, client, events = make_plugin(
         online_builds=["200"],
         client=client,
@@ -468,6 +476,22 @@ def test_when_stopped_announces_when_server_is_started() -> None:
     assert client.server_version_calls == 3
     assert client.status_calls == 2
     assert client.announce_calls == 1
+    assert client.update_server_calls == 0
+    assert [event.type for event in events] == ["server_update.outdated"]
+    assert plugin.status().state == "outdated"
+
+
+def test_when_stopped_waits_without_announce_when_server_is_not_ready_or_stopped() -> None:
+    client = FakeControlClient(["100", "100"], status_states=["starting"])
+    plugin, online, client, events = make_plugin(online_builds=["200"], client=client)
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    assert online.calls == 1
+    assert client.server_version_calls == 2
+    assert client.status_calls == 1
+    assert client.announce_calls == 0
     assert client.update_server_calls == 0
     assert [event.type for event in events] == ["server_update.outdated"]
     assert plugin.status().state == "outdated"
@@ -528,7 +552,7 @@ def test_when_stopped_server_not_stopped_conflict_does_not_publish_failed() -> N
 def test_when_stopped_update_success_waits_for_matching_reconciliation_before_updated() -> None:
     client = FakeControlClient(
         ["100", "100", "150", "200"],
-        status_states=["stopped", "stopped", "running"],
+        status_states=["stopped", "stopped"],
     )
     plugin, online, client, events = make_plugin(online_builds=["200"], client=client)
 
@@ -550,7 +574,7 @@ def test_when_stopped_update_success_waits_for_matching_reconciliation_before_up
 
 
 def test_when_stopped_rechecks_status_immediately_before_update() -> None:
-    client = FakeControlClient(["100", "100"], status_states=["stopped", "available"])
+    client = FakeControlClient(["100", "100"], status_states=["stopped", "ready"])
     plugin, online, client, events = make_plugin(online_builds=["200"], client=client)
 
     run(plugin.check_once())
@@ -841,15 +865,15 @@ def test_announce_only_announces_outdated_at_configured_interval_without_online_
     assert [event.type for event in events] == ["server_update.outdated"]
     assert client.announcements == [
         {
-            "message": "Server version is outdated. Target build: 200; local build: 100.",
+            "message": "服务器版本已过期。目标构建：200；当前构建：100。",
             "interval": 60.0,
-            "category": "server_update",
+            "category": None,
             "timeout": 10.0,
         },
         {
-            "message": "Server version is outdated. Target build: 200; local build: 100.",
+            "message": "服务器版本已过期。目标构建：200；当前构建：100。",
             "interval": 60.0,
-            "category": "server_update",
+            "category": None,
             "timeout": 10.0,
         },
     ]
@@ -922,7 +946,7 @@ def test_autorestart_counts_down_stops_updates_reconciles_and_starts() -> None:
     sleep = SleepRecorder()
     client = FakeControlClient(
         ["100", "100", "200"],
-        status_states=["running", "running", "stopped"],
+        status_states=["ready", "ready", "stopped"],
     )
     plugin, online, client, events = make_plugin(
         online_builds=["200"],
@@ -942,9 +966,10 @@ def test_autorestart_counts_down_stops_updates_reconciles_and_starts() -> None:
     assert client.update_server_calls == 1
     assert client.start_calls == 1
     assert sleep.calls == [120.0, 60.0, 60.0, 30.0, 20.0] + ([1.0] * 10) + [1.0]
-    assert "5 minutes" in client.announcements[0]["message"]
-    assert "10 seconds" in client.announcements[5]["message"]
-    assert "1 second" in client.announcements[-1]["message"]
+    assert {announcement["category"] for announcement in client.announcements} == {None}
+    assert "5 分钟" in client.announcements[0]["message"]
+    assert "10 秒" in client.announcements[5]["message"]
+    assert "1 秒" in client.announcements[-1]["message"]
     assert client.operations[-5:] == ["status", "status", "update_server", "server_version", "start"]
     assert [event.type for event in events] == ["server_update.outdated", "server_update.updated"]
     assert events[1].payload == {
@@ -959,10 +984,90 @@ def test_autorestart_counts_down_stops_updates_reconciles_and_starts() -> None:
     assert plugin.status().details["target_build_id"] is None
 
 
+def test_autorestart_countdown_announce_conflict_enters_status_sequence() -> None:
+    sleep = SleepRecorder()
+    announce_conflict = ControlClientError(
+        operation="POST /server/announce",
+        category="upstream",
+        endpoint="/server/announce",
+        error_type="http_error",
+        http_status=409,
+        body={"detail": {"error": "server_unavailable"}},
+    )
+    client = FakeControlClient(
+        ["100", "100", "200"],
+        status_states=["ready", "stopped"],
+        announce_results=[
+            {"body": {"announced": True}},
+            announce_conflict,
+        ],
+    )
+    plugin, _, client, events = make_plugin(
+        online_builds=["200"],
+        client=client,
+        config_settings={"update_policy": "autorestart"},
+    )
+    plugin.runtime.sleep = sleep.sleep
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    assert client.announce_calls == 2
+    assert sleep.calls == [120.0]
+    assert client.status_calls == 2
+    assert client.stop_calls == 0
+    assert client.update_server_calls == 1
+    assert client.start_calls == 1
+    assert [event.type for event in events] == ["server_update.outdated", "server_update.updated"]
+    assert plugin.status().state == "idle"
+
+
+def test_autorestart_countdown_announce_conflict_ready_restarts_version_detection() -> None:
+    sleep = SleepRecorder()
+    announce_conflict = ControlClientError(
+        operation="POST /server/announce",
+        category="upstream",
+        endpoint="/server/announce",
+        error_type="http_error",
+        http_status=409,
+        body={"detail": {"error": "server_unavailable"}},
+    )
+    client = FakeControlClient(
+        ["100", "100", "100"],
+        status_states=["ready", "restarting", "ready"],
+        announce_results=[
+            {"body": {"announced": True}},
+            announce_conflict,
+        ],
+    )
+    plugin, online, client, events = make_plugin(
+        online_builds=["200", "200"],
+        client=client,
+        config_settings={"update_policy": "autorestart"},
+    )
+    plugin.runtime.sleep = sleep.sleep
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    assert online.calls == 2
+    assert client.server_version_calls == 3
+    assert client.status_calls == 3
+    assert client.announce_calls == 2
+    assert client.stop_calls == 0
+    assert client.update_server_calls == 0
+    assert client.start_calls == 0
+    assert sleep.calls == [120.0, 1.0]
+    assert [event.type for event in events] == ["server_update.outdated", "server_update.outdated"]
+    assert plugin.status().state == "outdated"
+    assert plugin.status().details["target_build_id"] == "200"
+    assert plugin.status().details["local_build_id"] == "100"
+
+
 def test_autorestart_starts_even_when_reconciliation_does_not_match_target() -> None:
     client = FakeControlClient(
         ["100", "100", "150"],
-        status_states=["available", "stopped"],
+        status_states=["ready", "stopped"],
     )
     plugin, _, client, events = make_plugin(
         online_builds=["200"],
@@ -981,6 +1086,24 @@ def test_autorestart_starts_even_when_reconciliation_does_not_match_target() -> 
     assert plugin.status().details["target_build_id"] == "200"
     assert plugin.status().details["local_build_id"] == "150"
 
+    stopped_client = FakeControlClient(
+        ["100", "100", "150"],
+        status_states=["stopped", "stopped"],
+    )
+    stopped_plugin, _, stopped_client, _ = make_plugin(
+        online_builds=["200"],
+        client=stopped_client,
+        config_settings={"update_policy": "autorestart"},
+    )
+
+    run(stopped_plugin.check_once())
+    run(stopped_plugin.check_once())
+
+    assert stopped_client.announce_calls == 0
+    assert stopped_client.stop_calls == 1
+    assert stopped_client.update_server_calls == 1
+    assert stopped_client.start_calls == 1
+
 
 def test_autorestart_stop_failure_publishes_failed_event() -> None:
     stop_error = ControlClientError(
@@ -993,7 +1116,7 @@ def test_autorestart_stop_failure_publishes_failed_event() -> None:
     )
     client = FakeControlClient(
         ["100", "100"],
-        status_states=["running"],
+        status_states=["ready"],
         stop_results=[stop_error],
     )
     plugin, _, client, events = make_plugin(
@@ -1026,7 +1149,7 @@ def test_autorestart_start_failure_publishes_failed_event_after_reconciliation_a
     )
     client = FakeControlClient(
         ["100", "100", "150"],
-        status_states=["started", "stopped"],
+        status_states=["ready", "stopped"],
         start_results=[start_error],
     )
     plugin, _, client, events = make_plugin(
@@ -1062,7 +1185,7 @@ def test_autorestart_check_once_allows_only_one_active_restart_workflow() -> Non
 
         client = FakeControlClient(
             ["100", "100", "100", "100", "200"],
-            status_states=["running", "stopped"],
+            status_states=["ready", "stopped"],
         )
         plugin, _, client, _ = make_plugin(
             online_builds=["200"],

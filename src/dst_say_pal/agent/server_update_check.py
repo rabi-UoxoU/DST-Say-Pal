@@ -304,14 +304,24 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             target_build_id,
             local_build_id,
         )
-        if lifecycle_state != "stopped":
+        if lifecycle_state == "ready":
             self.logger.debug(
-                "server not stopped; announcing outdated target=%s local=%s state=%s",
+                "server ready; announcing outdated target=%s local=%s state=%s",
                 target_build_id,
                 local_build_id,
                 lifecycle_state,
             )
             await self._announce_outdated_if_due(target_build_id, local_build_id)
+            self._state.phase = "outdated"
+            return
+
+        if lifecycle_state != "stopped":
+            self.logger.debug(
+                "server is neither ready nor stopped; waiting target=%s local=%s state=%s",
+                target_build_id,
+                local_build_id,
+                lifecycle_state,
+            )
             self._state.phase = "outdated"
             return
 
@@ -432,16 +442,40 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             target_build_id,
             local_build_id,
         )
-        if lifecycle_state in {"started", "available", "running"}:
-            await self._send_restart_countdown_announcements(target_build_id, local_build_id)
+        should_stop_server = True
+        if lifecycle_state == "ready":
+            should_stop_server = await self._send_restart_countdown_announcements(
+                target_build_id,
+                local_build_id,
+            )
 
         self._state.phase = "stopping"
-        self.logger.debug("autorestart stopping server target=%s local=%s", target_build_id, local_build_id)
-        if not await self._stop_server_for_autorestart(target_build_id, local_build_id):
-            return
+        if should_stop_server:
+            self.logger.debug("autorestart stopping server target=%s local=%s", target_build_id, local_build_id)
+            if not await self._stop_server_for_autorestart(target_build_id, local_build_id):
+                return
+        else:
+            self.logger.debug(
+                "autorestart skipping stop after countdown conflict target=%s local=%s",
+                target_build_id,
+                local_build_id,
+            )
 
-        stopped = await self._wait_for_server_stopped()
-        if not stopped:
+        stopped_or_ready = (
+            await self._wait_for_server_stopped()
+            if should_stop_server
+            else await self._wait_for_server_stopped_or_ready()
+        )
+        if stopped_or_ready == "ready":
+            self.logger.debug(
+                "autorestart observed ready after countdown conflict; restarting version detection "
+                "target=%s local=%s",
+                target_build_id,
+                local_build_id,
+            )
+            await self._restart_version_detection()
+            return
+        if stopped_or_ready != "stopped":
             self._state.phase = "outdated"
             self.logger.debug("autorestart server did not stop target=%s local=%s", target_build_id, local_build_id)
             await self._publish_failed_event(
@@ -486,23 +520,23 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
 
         await self._start_server_after_autorestart(target_build_id, self._state.local_build_id or local_build_id)
 
-    async def _send_restart_countdown_announcements(self, target_build_id: str, local_build_id: str) -> None:
+    async def _send_restart_countdown_announcements(self, target_build_id: str, local_build_id: str) -> bool:
         countdown_points = [
-            (300.0, "5 minutes"),
-            (180.0, "3 minutes"),
-            (120.0, "2 minutes"),
-            (60.0, "1 minute"),
-            (30.0, "30 seconds"),
-            (10.0, "10 seconds"),
-            (9.0, "9 seconds"),
-            (8.0, "8 seconds"),
-            (7.0, "7 seconds"),
-            (6.0, "6 seconds"),
-            (5.0, "5 seconds"),
-            (4.0, "4 seconds"),
-            (3.0, "3 seconds"),
-            (2.0, "2 seconds"),
-            (1.0, "1 second"),
+            (300.0, "5 分钟"),
+            (180.0, "3 分钟"),
+            (120.0, "2 分钟"),
+            (60.0, "1 分钟"),
+            (30.0, "30 秒"),
+            (10.0, "10 秒"),
+            (9.0, "9 秒"),
+            (8.0, "8 秒"),
+            (7.0, "7 秒"),
+            (6.0, "6 秒"),
+            (5.0, "5 秒"),
+            (4.0, "4 秒"),
+            (3.0, "3 秒"),
+            (2.0, "2 秒"),
+            (1.0, "1 秒"),
         ]
         self._state.phase = "restart_countdown"
         previous_remaining: float | None = None
@@ -510,8 +544,16 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             if previous_remaining is not None:
                 await self._sleep_until_stop(previous_remaining - remaining)
             previous_remaining = remaining
-            await self._announce_restart_countdown(target_build_id, local_build_id, label, remaining)
+            should_continue = await self._announce_restart_countdown(
+                target_build_id,
+                local_build_id,
+                label,
+                remaining,
+            )
+            if not should_continue:
+                return False
         await self._sleep_until_stop(1.0)
+        return True
 
     async def _announce_restart_countdown(
         self,
@@ -519,10 +561,10 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
         local_build_id: str,
         label: str,
         remaining_seconds: float,
-    ) -> None:
+    ) -> bool:
         message = (
-            f"Server update to build {target_build_id} will restart the server in {label}. "
-            f"Current build: {local_build_id}."
+            f"服务器将更新至构建 {target_build_id}，并在 {label}后自动重启。"
+            f"当前构建：{local_build_id}。"
         )
         try:
             client = self.runtime.control_client_factory()
@@ -530,8 +572,28 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
                 client.announce,
                 message,
                 interval=None,
-                category="server_update",
             )
+            return True
+        except ControlClientError as exc:
+            if exc.http_status == 409:
+                self.logger.debug(
+                    "restart countdown announce conflicted; continuing to status sequence "
+                    "target=%s local=%s remaining=%s",
+                    target_build_id,
+                    local_build_id,
+                    remaining_seconds,
+                )
+                return False
+            self._record_expected_announce_failure(
+                phase="restart_countdown",
+                detail={
+                    "message": str(redact_sensitive(str(exc))),
+                    "target_build_id": target_build_id,
+                    "local_build_id": local_build_id,
+                    "remaining_seconds": remaining_seconds,
+                },
+            )
+            return True
         except Exception as exc:
             self._record_expected_announce_failure(
                 phase="restart_countdown",
@@ -542,6 +604,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
                     "remaining_seconds": remaining_seconds,
                 },
             )
+            return True
 
     async def _stop_server_for_autorestart(self, target_build_id: str, local_build_id: str) -> bool:
         try:
@@ -574,17 +637,37 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             )
             return False
 
-    async def _wait_for_server_stopped(self) -> bool:
+    async def _wait_for_server_stopped(self) -> str | None:
         max_attempts = max(1, int(self.config.local_api_timeout_seconds))
         for attempt in range(max_attempts):
             lifecycle_state = await self._read_server_lifecycle_state()
             if lifecycle_state == "stopped":
-                return True
+                return "stopped"
             if lifecycle_state is None:
-                return False
+                return None
             if attempt < max_attempts - 1:
                 await self._sleep_until_stop(1.0)
-        return False
+        return None
+
+    async def _wait_for_server_stopped_or_ready(self) -> str | None:
+        max_attempts = max(1, int(self.config.local_api_timeout_seconds))
+        for attempt in range(max_attempts):
+            lifecycle_state = await self._read_server_lifecycle_state()
+            if lifecycle_state in {"stopped", "ready"}:
+                return lifecycle_state
+            if lifecycle_state is None:
+                return None
+            if attempt < max_attempts - 1:
+                await self._sleep_until_stop(1.0)
+        return None
+
+    async def _restart_version_detection(self) -> None:
+        self._state.target_build_id = None
+        self._state.outdated_since = None
+        self._state.outdated_correlation_id = None
+        self._state.lock_retry_attempts = 0
+        self._state.phase = "idle"
+        await self._check_online_then_local()
 
     async def _update_server_for_autorestart(self, target_build_id: str, local_build_id: str) -> bool:
         self._state.phase = "updating"
@@ -683,8 +766,8 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             return
 
         message = (
-            "Server version is outdated. "
-            f"Target build: {target_build_id}; local build: {local_build_id}."
+            "服务器版本已过期。"
+            f"目标构建：{target_build_id}；当前构建：{local_build_id}。"
         )
         try:
             self.logger.debug(
@@ -698,7 +781,6 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
                 client.announce,
                 message,
                 interval=self.config.announce_interval_seconds,
-                category="server_update",
             )
         except Exception as exc:
             self._record_expected_announce_failure(
