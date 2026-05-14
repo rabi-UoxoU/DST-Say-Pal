@@ -138,6 +138,12 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
+        self.logger.debug(
+            "starting server update check plugin interval=%s policy=%s online_url=%s",
+            self.config.check_interval_seconds,
+            self.config.update_policy,
+            self.config.online_version_url,
+        )
         self._stop_event.clear()
         if self._state.phase == "stopped":
             self._state.phase = "idle"
@@ -145,6 +151,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
         await asyncio.sleep(0)
 
     async def stop(self) -> None:
+        self.logger.debug("stopping server update check plugin phase=%s", self._state.phase)
         self._stop_event.set()
         task = self._task
         if task is not None:
@@ -175,14 +182,30 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
     async def check_once(self) -> None:
         async with self._operation_lock:
             if self._state.target_build_id is not None:
+                self.logger.debug(
+                    "check_once branch=outdated_reconcile phase=%s target=%s policy=%s",
+                    self._state.phase,
+                    self._state.target_build_id,
+                    self.config.update_policy,
+                )
                 await self._reconcile_outdated()
             else:
+                self.logger.debug(
+                    "check_once branch=online_local_detection phase=%s policy=%s",
+                    self._state.phase,
+                    self.config.update_policy,
+                )
                 await self._check_online_then_local()
 
     async def _run(self) -> None:
         try:
             while not self._stop_event.is_set():
                 await self.check_once()
+                self.logger.debug(
+                    "server update check sleeping seconds=%s phase=%s",
+                    self.config.check_interval_seconds,
+                    self._state.phase,
+                )
                 await self._sleep_until_stop(self.config.check_interval_seconds)
         except asyncio.CancelledError:
             raise
@@ -191,6 +214,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "failed"
 
     async def _check_online_then_local(self) -> None:
+        self.logger.debug("starting online/local version check policy=%s", self.config.update_policy)
         self._state.phase = "checking"
         target_build_id = await self._fetch_target_build_id()
         if target_build_id is None:
@@ -207,6 +231,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.local_build_id = local_build_id
             self._state.outdated_since = None
             self._state.phase = "idle"
+            self.logger.debug("versions match build=%s phase=idle", local_build_id)
             return
 
         self._state.target_build_id = target_build_id
@@ -216,6 +241,12 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
         self._state.outdated_correlation_id = _server_update_correlation_id(target_build_id, detected_at)
         self._state.phase = "outdated"
         self._state.last_error = None
+        self.logger.debug(
+            "outdated detected target=%s local=%s policy=%s",
+            target_build_id,
+            local_build_id,
+            self.config.update_policy,
+        )
         await self._publish_update_event(
             SERVER_UPDATE_OUTDATED_EVENT,
             target_build_id,
@@ -229,12 +260,14 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "idle"
             return
 
+        self.logger.debug("reconciling outdated server update target=%s", target_build_id)
         local_build_id = await self._read_local_build_id()
         if local_build_id is None:
             self._state.phase = "outdated"
             return
 
         self._state.local_build_id = local_build_id
+        self.logger.debug("reconcile local build id target=%s local=%s", target_build_id, local_build_id)
         if local_build_id != target_build_id:
             self._state.phase = "outdated"
             if self.config.update_policy == "announce_only":
@@ -257,6 +290,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
         self._state.lock_retry_attempts = 0
         self._state.phase = "idle"
         self._state.last_error = None
+        self.logger.debug("outdated cleared target=%s local=%s phase=idle", target_build_id, local_build_id)
 
     async def _handle_when_stopped_outdated(self, target_build_id: str, local_build_id: str) -> None:
         lifecycle_state = await self._read_server_lifecycle_state()
@@ -264,11 +298,24 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "outdated"
             return
 
+        self.logger.debug(
+            "when_stopped lifecycle state=%s target=%s local=%s",
+            lifecycle_state,
+            target_build_id,
+            local_build_id,
+        )
         if lifecycle_state != "stopped":
+            self.logger.debug(
+                "server not stopped; announcing outdated target=%s local=%s state=%s",
+                target_build_id,
+                local_build_id,
+                lifecycle_state,
+            )
             await self._announce_outdated_if_due(target_build_id, local_build_id)
             self._state.phase = "outdated"
             return
 
+        self.logger.debug("server stopped; attempting update target=%s local=%s", target_build_id, local_build_id)
         await self._update_server_if_still_stopped(target_build_id, local_build_id)
 
     async def _update_server_if_still_stopped(self, target_build_id: str, local_build_id: str) -> None:
@@ -277,16 +324,30 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "outdated"
             return
         if lifecycle_state != "stopped":
+            self.logger.debug(
+                "update skipped because server is not stopped target=%s local=%s state=%s",
+                target_build_id,
+                local_build_id,
+                lifecycle_state,
+            )
             self._state.phase = "outdated"
             return
 
         self._state.phase = "updating"
         self._state.update_attempts += 1
+        self.logger.debug(
+            "attempting server update attempt=%s policy=%s target=%s local=%s",
+            self._state.update_attempts,
+            self.config.update_policy,
+            target_build_id,
+            local_build_id,
+        )
         try:
             client = self.runtime.control_client_factory()
             response = await self.runtime.run_blocking(client.update_server)
         except ControlClientError as exc:
             if _is_server_not_stopped_conflict(exc):
+                self.logger.debug("update skipped because server is not stopped conflict target=%s", target_build_id)
                 self._state.phase = "outdated"
                 return
             if exc.http_status == 423:
@@ -322,6 +383,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             return
 
         if _is_server_not_stopped_response(response):
+            self.logger.debug("update response reported server not stopped target=%s", target_build_id)
             self._state.phase = "outdated"
             return
 
@@ -330,6 +392,11 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "outdated"
             return
         self._state.local_build_id = refreshed_build_id
+        self.logger.debug(
+            "post-update refreshed local build id target=%s local=%s",
+            target_build_id,
+            refreshed_build_id,
+        )
         if refreshed_build_id == target_build_id:
             await self._publish_update_event(
                 SERVER_UPDATE_UPDATED_EVENT,
@@ -343,9 +410,15 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.lock_retry_attempts = 0
             self._state.phase = "idle"
             self._state.last_error = None
+            self.logger.debug("update reached target build target=%s phase=idle", target_build_id)
             return
 
         self._state.phase = "outdated"
+        self.logger.debug(
+            "update did not reach target build target=%s refreshed_local=%s phase=outdated",
+            target_build_id,
+            refreshed_build_id,
+        )
 
     async def _handle_autorestart_outdated(self, target_build_id: str, local_build_id: str) -> None:
         lifecycle_state = await self._read_server_lifecycle_state()
@@ -353,16 +426,24 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "outdated"
             return
 
+        self.logger.debug(
+            "autorestart lifecycle state=%s target=%s local=%s",
+            lifecycle_state,
+            target_build_id,
+            local_build_id,
+        )
         if lifecycle_state in {"started", "available", "running"}:
             await self._send_restart_countdown_announcements(target_build_id, local_build_id)
 
         self._state.phase = "stopping"
+        self.logger.debug("autorestart stopping server target=%s local=%s", target_build_id, local_build_id)
         if not await self._stop_server_for_autorestart(target_build_id, local_build_id):
             return
 
         stopped = await self._wait_for_server_stopped()
         if not stopped:
             self._state.phase = "outdated"
+            self.logger.debug("autorestart server did not stop target=%s local=%s", target_build_id, local_build_id)
             await self._publish_failed_event(
                 phase="stop",
                 error_type="server_not_stopped",
@@ -392,10 +473,16 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.lock_retry_attempts = 0
             self._state.phase = "idle"
             self._state.last_error = None
+            self.logger.debug("autorestart update reached target build target=%s phase=idle", target_build_id)
         else:
             if refreshed_build_id is not None:
                 self._state.local_build_id = refreshed_build_id
             self._state.phase = "outdated"
+            self.logger.debug(
+                "autorestart update did not reach target build target=%s refreshed_local=%s",
+                target_build_id,
+                refreshed_build_id,
+            )
 
         await self._start_server_after_autorestart(target_build_id, self._state.local_build_id or local_build_id)
 
@@ -502,6 +589,13 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
     async def _update_server_for_autorestart(self, target_build_id: str, local_build_id: str) -> bool:
         self._state.phase = "updating"
         self._state.update_attempts += 1
+        self.logger.debug(
+            "attempting server update attempt=%s policy=%s target=%s local=%s",
+            self._state.update_attempts,
+            self.config.update_policy,
+            target_build_id,
+            local_build_id,
+        )
         try:
             client = self.runtime.control_client_factory()
             await self.runtime.run_blocking(client.update_server)
@@ -579,6 +673,13 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             last_announce_at is not None
             and now - last_announce_at < self.config.announce_interval_seconds
         ):
+            self.logger.debug(
+                "outdated announce skipped target=%s local=%s elapsed=%s interval=%s",
+                target_build_id,
+                local_build_id,
+                now - last_announce_at,
+                self.config.announce_interval_seconds,
+            )
             return
 
         message = (
@@ -586,6 +687,12 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             f"Target build: {target_build_id}; local build: {local_build_id}."
         )
         try:
+            self.logger.debug(
+                "announcing outdated server update target=%s local=%s interval=%s",
+                target_build_id,
+                local_build_id,
+                self.config.announce_interval_seconds,
+            )
             client = self.runtime.control_client_factory()
             await self.runtime.run_blocking(
                 client.announce,
@@ -604,6 +711,7 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             return
 
         self._state.last_announce_at = now
+        self.logger.debug("outdated announce sent target=%s local=%s", target_build_id, local_build_id)
 
     async def _schedule_lock_retry(
         self,
@@ -629,6 +737,13 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
         if locked_resource is not None:
             detail["locked_resource"] = locked_resource
 
+        self.logger.debug(
+            "server update lock retry scheduled attempt=%s base_delay=%s jittered_delay=%s locked_resource=%s",
+            attempt_count,
+            base_delay,
+            jittered_delay,
+            locked_resource,
+        )
         self._record_lock_retry_diagnostic(attempt_count=attempt_count, detail=detail)
         await self._publish_retry_scheduled_event(
             phase="waiting_for_lock_retry",
@@ -643,17 +758,25 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
 
     async def _fetch_target_build_id(self) -> str | None:
         try:
-            return await fetch_target_build_id(
+            self.logger.debug(
+                "fetching online build id url=%s timeout=%s",
+                self.config.online_version_url,
+                self.config.online_timeout_seconds,
+            )
+            target_build_id = await fetch_target_build_id(
                 self.config.online_version_url,
                 self.config.online_timeout_seconds,
                 run_blocking=self.runtime.run_blocking,
             )
+            self.logger.debug("fetched online build id target=%s", target_build_id)
+            return target_build_id
         except Exception as exc:
             self._record_error("online_version_error", exc)
             return None
 
     async def _read_local_build_id(self) -> str | None:
         try:
+            self.logger.debug("reading local build id action=server_version timeout=%s", self.config.local_api_timeout_seconds)
             client = self.runtime.control_client_factory()
             previous_timeout = getattr(client, "request_timeout", None)
             can_restore_timeout = hasattr(client, "request_timeout")
@@ -664,16 +787,21 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             finally:
                 if can_restore_timeout:
                     setattr(client, "request_timeout", previous_timeout)
-            return parse_local_build_id(response)
+            local_build_id = parse_local_build_id(response)
+            self.logger.debug("read local build id local=%s", local_build_id)
+            return local_build_id
         except Exception as exc:
             self._record_error("local_version_error", exc)
             return None
 
     async def _read_server_lifecycle_state(self) -> str | None:
         try:
+            self.logger.debug("reading server lifecycle state action=status")
             client = self.runtime.control_client_factory()
             response = await self.runtime.run_blocking(client.status)
-            return parse_server_lifecycle_state(response)
+            lifecycle_state = parse_server_lifecycle_state(response)
+            self.logger.debug("read server lifecycle state state=%s", lifecycle_state)
+            return lifecycle_state
         except Exception as exc:
             self._record_error("server_status_error", exc)
             return None
@@ -833,11 +961,31 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             created_at=self.runtime.clock.time(),
             payload=safe_payload,
         )
+        self.logger.debug(
+            "publishing server update event type=%s phase=%s correlation_id=%s target=%s local=%s",
+            event_type,
+            phase,
+            event.correlation_id,
+            target_build_id,
+            local_build_id,
+        )
         result = await self.runtime.publish(event)
         if result.accepted:
             self._published += 1
+            self.logger.debug(
+                "server update event accepted type=%s event_id=%s reason=%s",
+                event_type,
+                result.event_id,
+                result.reason,
+            )
         else:
             self._publish_failures += 1
+            self.logger.debug(
+                "server update event rejected type=%s event_id=%s reason=%s",
+                event_type,
+                result.event_id,
+                result.reason,
+            )
             self._record_diagnostic(
                 {
                     "error_type": "publish_failed",

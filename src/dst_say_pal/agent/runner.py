@@ -39,8 +39,11 @@ def configure_logging(log_level: str | int = logging.INFO) -> logging.Logger:
         level = logging.getLevelName(log_level.upper())
         if not isinstance(level, int):
             raise ValueError(f"unknown log level: {log_level}")
-    logging.basicConfig(level=level, format=LOG_FORMAT, stream=sys.stderr)
-    return logging.getLogger(LOGGER_NAME)
+    logging.basicConfig(level=logging.WARNING, format=LOG_FORMAT, stream=sys.stderr)
+    logging.getLogger().setLevel(logging.WARNING)
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.setLevel(level)
+    return logger
 
 
 def run_once(

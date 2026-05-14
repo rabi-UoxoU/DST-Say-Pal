@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -342,6 +343,19 @@ def test_matching_versions_remain_non_outdated_without_event() -> None:
     assert events == []
 
 
+def test_matching_versions_emit_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    plugin, _, _, _ = make_plugin(online_builds=["100"], local_builds=["100"])
+
+    run(plugin.check_once())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("starting online/local version check" in message for message in messages)
+    assert any("fetching online build id" in message and DEFAULT_ONLINE_VERSION_URL in message for message in messages)
+    assert any("reading local build id" in message for message in messages)
+    assert any("versions match" in message and "100" in message for message in messages)
+
+
 def test_mismatched_versions_enter_outdated_and_publish_event() -> None:
     plugin, online, client, events = make_plugin(online_builds=[200], local_builds=["100"])
 
@@ -365,6 +379,18 @@ def test_mismatched_versions_enter_outdated_and_publish_event() -> None:
         "attempt_count": 0,
         "detail": {},
     }
+
+
+def test_mismatched_versions_emit_outdated_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    plugin, _, _, _ = make_plugin(online_builds=["200"], local_builds=["100"])
+
+    run(plugin.check_once())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("outdated detected" in message and "target=200" in message and "local=100" in message for message in messages)
+    assert any("publishing server update event" in message and "server_update.outdated" in message for message in messages)
+    assert any("server update event accepted" in message and "server_update.outdated" in message for message in messages)
 
 
 def test_invalid_online_response_records_diagnostic_without_outdated() -> None:
@@ -576,6 +602,52 @@ def test_when_stopped_423_retry_after_schedules_lock_retry_without_failed_event(
     assert status.details["target_build_id"] == "200"
     assert status.details["lock_retry_attempts"] == 1
     assert status.details["last_error"]["error_type"] == "lock_conflict"
+
+
+def test_when_stopped_update_path_emits_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    client = FakeControlClient(["100", "100"], status_states=["stopped", "stopped"], update_results=[{"body": {"updated": True}}])
+    plugin, _, _, _ = make_plugin(online_builds=["200"], client=client)
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("reconciling outdated server update" in message and "target=200" in message for message in messages)
+    assert any("read server lifecycle state" in message and "stopped" in message for message in messages)
+    assert any("attempting server update" in message and "attempt=1" in message for message in messages)
+
+
+def test_lock_retry_emits_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    locked = ControlClientError(
+        operation="POST /admin/update-server",
+        category="upstream",
+        endpoint="/admin/update-server",
+        error_type="http_error",
+        http_status=423,
+        headers={"Retry-After": "42"},
+        body={"detail": {"locked_resource": "manifest.lock"}},
+    )
+    sleep = SleepRecorder()
+    random = FixedRandom(3.0)
+    client = FakeControlClient(["100", "100"], status_states=["stopped", "stopped"], update_results=[locked])
+    plugin, _, _, _ = make_plugin(online_builds=["200"], client=client)
+    plugin.runtime.sleep = sleep.sleep
+    plugin.runtime.random = random
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "server update lock retry scheduled" in message
+        and "attempt=1" in message
+        and "base_delay=42.0" in message
+        and "jittered_delay=45.0" in message
+        and "manifest.lock" in message
+        for message in messages
+    )
 
 
 @pytest.mark.parametrize("headers", [{}, {"retry-after": "not seconds"}, {"Retry-After": "0"}])
@@ -1085,6 +1157,34 @@ def test_failure_event_publish_rejection_records_diagnostic_without_crashing() -
         "reason": "queue_full password=[REDACTED]",
     }
     assert status.details["diagnostics"][-1] == status.details["last_error"]
+
+
+def test_publish_rejection_emits_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    events: list[Any] = []
+    online = OnlineVersionSource(["200"])
+    client = FakeControlClient(["100"])
+    config = ServerUpdateCheckConfig.from_settings(name="server-update-check", settings={"check_interval_seconds": 1})
+    runtime = runtime_for(
+        online=online,
+        client=client,
+        events=events,
+        reject_reason="queue_full",
+        reject_event_type="server_update.failed",
+    )
+    plugin = ServerUpdateCheckPlugin(config=config, runtime=runtime)
+
+    run(plugin.check_once())
+    run(plugin._publish_failed_event(phase="update", error_type="http_error", retryable=False, http_status=500))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("publishing server update event" in message and "server_update.failed" in message for message in messages)
+    assert any(
+        "server update event rejected" in message
+        and "server_update.failed" in message
+        and "queue_full" in message
+        for message in messages
+    )
 
 
 def test_expected_announce_failure_and_lock_retry_diagnostics_do_not_publish_failed() -> None:

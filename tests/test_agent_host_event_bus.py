@@ -88,9 +88,35 @@ def test_agent_configure_logging_uses_readable_terminal_format(monkeypatch) -> N
     logger = configure_logging()
 
     assert logger.name == "dst_say_pal.agent"
-    assert captured["level"] == logging.INFO
+    assert captured["level"] == logging.WARNING
     assert captured["format"] == LOG_FORMAT
     assert LOG_FORMAT == "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    assert logger.level == logging.INFO
+
+
+def test_agent_configure_logging_scopes_debug_to_application_logger(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_basic_config(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(logging, "basicConfig", fake_basic_config)
+
+    logger = configure_logging("DEBUG")
+
+    assert captured["level"] == logging.WARNING
+    assert logger.name == "dst_say_pal.agent"
+    assert logger.level == logging.DEBUG
+    assert logging.getLogger("dst_say_pal.agent.plugins").getEffectiveLevel() == logging.DEBUG
+
+
+def test_agent_configure_logging_rejects_unknown_level() -> None:
+    try:
+        configure_logging("NOPE")
+    except ValueError as exc:
+        assert "unknown log level: NOPE" in str(exc)
+    else:  # pragma: no cover - assertion clarity
+        raise AssertionError("configure_logging accepted an unknown level")
 
 
 def test_agent_host_owns_event_bus_and_plugin_source_lifecycle() -> None:
