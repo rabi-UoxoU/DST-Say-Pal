@@ -14,6 +14,7 @@ from dst_say_pal.agent.server_update_check import (
     LockRetryConfig,
     ServerUpdateCheckConfig,
     ServerUpdateCheckPlugin,
+    _compare_build_ids,
     fetch_target_build_id,
     parse_target_build_id,
 )
@@ -329,6 +330,24 @@ def test_fetch_target_build_id_uses_run_blocking_and_timeout() -> None:
     assert calls == [("https://example.test/version", 7.5)]
 
 
+@pytest.mark.parametrize(
+    ("local_build_id", "target_build_id", "expected"),
+    [
+        ("100", "200", "local_older"),
+        ("200", "200", "same_or_newer"),
+        ("250", "200", "same_or_newer"),
+        ("local-dev", "200", "not_numeric"),
+        ("200", "target-dev", "not_numeric"),
+    ],
+)
+def test_compare_build_ids_uses_integer_ordering(
+    local_build_id: str,
+    target_build_id: str,
+    expected: str,
+) -> None:
+    assert _compare_build_ids(local_build_id, target_build_id) == expected
+
+
 def test_matching_versions_remain_non_outdated_without_event() -> None:
     online = OnlineVersionSource(["100"])
     client = FakeControlClient(["100"])
@@ -364,7 +383,7 @@ def test_matching_versions_emit_debug_diagnostics(caplog: pytest.LogCaptureFixtu
     assert any("versions match" in message and "100" in message for message in messages)
 
 
-def test_mismatched_versions_enter_outdated_and_publish_event() -> None:
+def test_local_older_than_online_enters_outdated_and_publish_event() -> None:
     plugin, online, client, events = make_plugin(online_builds=[200], local_builds=["100"])
 
     run(plugin.check_once())
@@ -389,7 +408,7 @@ def test_mismatched_versions_enter_outdated_and_publish_event() -> None:
     }
 
 
-def test_mismatched_versions_emit_outdated_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+def test_local_older_than_online_emits_outdated_debug_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
     plugin, _, _, _ = make_plugin(online_builds=["200"], local_builds=["100"])
 
@@ -399,6 +418,77 @@ def test_mismatched_versions_emit_outdated_debug_diagnostics(caplog: pytest.LogC
     assert any("outdated detected" in message and "target=200" in message and "local=100" in message for message in messages)
     assert any("publishing server update event" in message and "server_update.outdated" in message for message in messages)
     assert any("server update event accepted" in message and "server_update.outdated" in message for message in messages)
+
+
+def test_local_newer_than_online_remains_non_outdated_and_logs_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    plugin, online, client, events = make_plugin(online_builds=["23119522"], local_builds=["23206748"])
+
+    run(plugin.check_once())
+
+    status = plugin.status()
+    assert status.state == "idle"
+    assert status.details["target_build_id"] is None
+    assert status.details["local_build_id"] == "23206748"
+    assert status.details["outdated_since"] is None
+    assert online.calls == 1
+    assert client.server_version_calls == 1
+    assert client.announce_calls == 0
+    assert client.update_server_calls == 0
+    assert client.stop_calls == 0
+    assert client.start_calls == 0
+    assert events == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "local build id is current or newer" in message
+        and "target=23119522" in message
+        and "local=23206748" in message
+        for message in messages
+    )
+
+
+@pytest.mark.parametrize(
+    ("online_build", "local_build"),
+    [
+        ("target-dev", "100"),
+        ("200", "local-dev"),
+    ],
+)
+def test_non_numeric_build_id_skips_outdated_and_policy_actions(
+    online_build: str,
+    local_build: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    plugin, online, client, events = make_plugin(
+        online_builds=[online_build],
+        local_builds=[local_build],
+        config_settings={"update_policy": "autorestart"},
+    )
+
+    run(plugin.check_once())
+
+    status = plugin.status()
+    assert status.state == "idle"
+    assert status.details["target_build_id"] is None
+    assert status.details["local_build_id"] == local_build
+    assert status.details["outdated_since"] is None
+    assert online.calls == 1
+    assert client.server_version_calls == 1
+    assert client.announce_calls == 0
+    assert client.update_server_calls == 0
+    assert client.stop_calls == 0
+    assert client.start_calls == 0
+    assert events == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "build id comparison skipped because values are not numeric" in message
+        and f"target={online_build}" in message
+        and f"local={local_build}" in message
+        for message in messages
+    )
 
 
 def test_invalid_online_response_records_diagnostic_without_outdated() -> None:
@@ -455,6 +545,73 @@ def test_outdated_stops_online_polling_and_reconciles_manual_update() -> None:
     assert plugin.status().state == "idle"
     assert plugin.status().details["target_build_id"] is None
     assert plugin.status().details["local_build_id"] == "200"
+
+
+def test_outdated_reconcile_clears_when_local_newer_than_target() -> None:
+    client = FakeControlClient(["100", "250"])
+    plugin, online, client, events = make_plugin(
+        online_builds=["200"],
+        client=client,
+        config_settings={"update_policy": "autorestart"},
+    )
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    assert online.calls == 1
+    assert client.server_version_calls == 2
+    assert client.status_calls == 0
+    assert client.announce_calls == 0
+    assert client.stop_calls == 0
+    assert client.update_server_calls == 0
+    assert client.start_calls == 0
+    assert [event.type for event in events] == ["server_update.outdated", "server_update.updated"]
+    assert events[1].payload == {
+        "policy": "autorestart",
+        "phase": "updated",
+        "target_build_id": "200",
+        "local_build_id": "250",
+        "attempt_count": 0,
+        "detail": {},
+    }
+    assert plugin.status().state == "idle"
+    assert plugin.status().details["target_build_id"] is None
+    assert plugin.status().details["local_build_id"] == "250"
+
+
+def test_outdated_reconcile_non_numeric_keeps_outdated_and_skips_policy_actions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="dst_say_pal.agent.plugins.server_update_check")
+    client = FakeControlClient(["100", "local-dev"])
+    plugin, online, client, events = make_plugin(
+        online_builds=["200"],
+        client=client,
+        config_settings={"update_policy": "autorestart"},
+    )
+
+    run(plugin.check_once())
+    run(plugin.check_once())
+
+    status = plugin.status()
+    assert status.state == "outdated"
+    assert status.details["target_build_id"] == "200"
+    assert status.details["local_build_id"] == "local-dev"
+    assert online.calls == 1
+    assert client.server_version_calls == 2
+    assert client.status_calls == 0
+    assert client.announce_calls == 0
+    assert client.stop_calls == 0
+    assert client.update_server_calls == 0
+    assert client.start_calls == 0
+    assert [event.type for event in events] == ["server_update.outdated"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "outdated reconcile skipped because build ids are not numeric" in message
+        and "target=200" in message
+        and "local=local-dev" in message
+        for message in messages
+    )
 
 
 def test_when_stopped_announces_when_server_is_ready() -> None:

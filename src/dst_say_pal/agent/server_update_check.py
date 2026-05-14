@@ -33,6 +33,7 @@ SERVER_UPDATE_CHECK_SOURCE = "server_update_check"
 ALLOWED_UPDATE_POLICIES = frozenset({"announce_only", "when_stopped", "autorestart"})
 
 RunBlocking = Callable[..., Awaitable[Any]]
+BuildIdComparison = Literal["local_older", "same_or_newer", "not_numeric"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,12 +227,34 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "failed"
             return
 
-        if target_build_id == local_build_id:
+        comparison = _compare_build_ids(local_build_id, target_build_id)
+        if comparison == "not_numeric":
             self._state.target_build_id = None
             self._state.local_build_id = local_build_id
             self._state.outdated_since = None
+            self._state.outdated_correlation_id = None
             self._state.phase = "idle"
-            self.logger.debug("versions match build=%s phase=idle", local_build_id)
+            self.logger.debug(
+                "build id comparison skipped because values are not numeric target=%s local=%s phase=idle",
+                target_build_id,
+                local_build_id,
+            )
+            return
+
+        if comparison == "same_or_newer":
+            self._state.target_build_id = None
+            self._state.local_build_id = local_build_id
+            self._state.outdated_since = None
+            self._state.outdated_correlation_id = None
+            self._state.phase = "idle"
+            if target_build_id == local_build_id:
+                self.logger.debug("versions match build=%s phase=idle", local_build_id)
+            else:
+                self.logger.debug(
+                    "local build id is current or newer target=%s local=%s phase=idle",
+                    target_build_id,
+                    local_build_id,
+                )
             return
 
         self._state.target_build_id = target_build_id
@@ -268,7 +291,17 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
 
         self._state.local_build_id = local_build_id
         self.logger.debug("reconcile local build id target=%s local=%s", target_build_id, local_build_id)
-        if local_build_id != target_build_id:
+        comparison = _compare_build_ids(local_build_id, target_build_id)
+        if comparison == "not_numeric":
+            self._state.phase = "outdated"
+            self.logger.debug(
+                "outdated reconcile skipped because build ids are not numeric target=%s local=%s",
+                target_build_id,
+                local_build_id,
+            )
+            return
+
+        if comparison == "local_older":
             self._state.phase = "outdated"
             if self.config.update_policy == "announce_only":
                 await self._announce_outdated_if_due(target_build_id, local_build_id)
@@ -407,7 +440,8 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             target_build_id,
             refreshed_build_id,
         )
-        if refreshed_build_id == target_build_id:
+        refreshed_comparison = _compare_build_ids(refreshed_build_id, target_build_id)
+        if refreshed_comparison == "same_or_newer":
             await self._publish_update_event(
                 SERVER_UPDATE_UPDATED_EVENT,
                 target_build_id,
@@ -421,6 +455,14 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             self._state.phase = "idle"
             self._state.last_error = None
             self.logger.debug("update reached target build target=%s phase=idle", target_build_id)
+            return
+        if refreshed_comparison == "not_numeric":
+            self._state.phase = "outdated"
+            self.logger.debug(
+                "post-update reconciliation skipped because build ids are not numeric target=%s local=%s",
+                target_build_id,
+                refreshed_build_id,
+            )
             return
 
         self._state.phase = "outdated"
@@ -493,7 +535,12 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             return
 
         refreshed_build_id = await self._read_local_build_id()
-        if refreshed_build_id == target_build_id:
+        refreshed_comparison = (
+            _compare_build_ids(refreshed_build_id, target_build_id)
+            if refreshed_build_id is not None
+            else "not_numeric"
+        )
+        if refreshed_comparison == "same_or_newer":
             self._state.local_build_id = refreshed_build_id
             await self._publish_update_event(
                 SERVER_UPDATE_UPDATED_EVENT,
@@ -512,11 +559,19 @@ class ServerUpdateCheckPlugin(AgentPluginBase):
             if refreshed_build_id is not None:
                 self._state.local_build_id = refreshed_build_id
             self._state.phase = "outdated"
-            self.logger.debug(
-                "autorestart update did not reach target build target=%s refreshed_local=%s",
-                target_build_id,
-                refreshed_build_id,
-            )
+            if refreshed_comparison == "not_numeric":
+                self.logger.debug(
+                    "autorestart post-update reconciliation skipped because build ids are not numeric "
+                    "target=%s local=%s",
+                    target_build_id,
+                    refreshed_build_id,
+                )
+            else:
+                self.logger.debug(
+                    "autorestart update did not reach target build target=%s refreshed_local=%s",
+                    target_build_id,
+                    refreshed_build_id,
+                )
 
         await self._start_server_after_autorestart(target_build_id, self._state.local_build_id or local_build_id)
 
@@ -1216,6 +1271,17 @@ def _normalize_build_id(value: object, field_name: str) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()
     raise ValueError(f"{field_name} must be a non-empty string or integer")
+
+
+def _compare_build_ids(local_build_id: str, target_build_id: str) -> BuildIdComparison:
+    try:
+        local = int(local_build_id)
+        target = int(target_build_id)
+    except ValueError:
+        return "not_numeric"
+    if local < target:
+        return "local_older"
+    return "same_or_newer"
 
 
 def _server_update_correlation_id(target_build_id: str, detected_at: float) -> str:
