@@ -30,7 +30,7 @@ class RecordingPlugin:
         self.wait_forever = wait_forever
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> object:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> object:
         self.calls.append((event, context))
         if self.wait_forever:
             await asyncio.Event().wait()
@@ -88,6 +88,26 @@ def test_dispatch_filters_plugins_by_subscription() -> None:
 
     assert len(matching.calls) == 1
     assert skipped.calls == []
+
+
+def test_dispatch_uses_on_message_not_legacy_handle() -> None:
+    class OnMessageOnlyPlugin(RecordingPlugin):
+        async def handle(self, event: AgentEvent, context: PluginContext) -> object:
+            raise AssertionError("legacy handle should not be called")
+
+    async def scenario() -> tuple[OnMessageOnlyPlugin, dict[str, Any]]:
+        plugin = OnMessageOnlyPlugin()
+        bus = AgentEventBus(plugins=(plugin,))
+        await bus.start()
+        await bus.publish(make_event("event-1"))
+        await bus.shutdown()
+        return plugin, bus.status()["metrics"]
+
+    plugin, metrics = run(scenario())
+
+    assert [event.event_id for event, _context in plugin.calls] == ["event-1"]
+    assert metrics["plugin_errors"] == 0
+    assert metrics["dispatched"] == 1
 
 
 def test_duplicate_events_are_dropped_before_dispatch() -> None:

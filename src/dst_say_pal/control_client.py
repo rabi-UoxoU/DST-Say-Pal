@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import socket
+from types import MappingProxyType
 from typing import Any, Protocol
 import urllib.error
 import urllib.parse
@@ -42,9 +43,11 @@ class ControlClientError(Exception):
     http_status: int | None = None
     body: object | None = None
     raw_body: str | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         Exception.__init__(self, f"{self.category}:{self.error_type} during {self.operation} {self.endpoint}")
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
 
     def to_dict(self) -> ControlErrorResponse:
         error: dict[str, object] = {
@@ -59,6 +62,8 @@ class ControlClientError(Exception):
             error["body"] = self.body
         if self.raw_body is not None:
             error["raw_body"] = self.raw_body
+        if self.headers:
+            error["headers"] = dict(self.headers)
         return {"error": error}
 
 
@@ -127,6 +132,17 @@ class ControlClient:
         except json.JSONDecodeError:
             return False, None, raw_body
 
+    @staticmethod
+    def _copy_headers(headers: object | None) -> dict[str, str]:
+        if headers is None:
+            return {}
+
+        items = getattr(headers, "items", None)
+        if items is None:
+            return {}
+
+        return {str(key): str(value) for key, value in items()}
+
     @classmethod
     def _upstream_error(
         cls,
@@ -135,6 +151,7 @@ class ControlClient:
         endpoint: str,
         status: int,
         body: bytes,
+        headers: object | None = None,
     ) -> ControlClientError:
         is_json, json_body, raw_body = cls._decode_json_body(body)
         return ControlClientError(
@@ -145,6 +162,7 @@ class ControlClient:
             http_status=status,
             body=json_body if is_json else None,
             raw_body=raw_body,
+            headers=cls._copy_headers(headers),
         )
 
     @staticmethod
@@ -180,6 +198,7 @@ class ControlClient:
                 endpoint=endpoint,
                 status=int(exc.code),
                 body=exc.read(),
+                headers=exc.headers,
             ) from exc
         except (socket.timeout, TimeoutError) as exc:
             raise self._transport_error(operation=operation, endpoint=endpoint, error_type="timeout") from exc
@@ -258,6 +277,12 @@ class ControlClient:
 
     def get_job(self, job_id: str) -> ControlSuccessResponse:
         return self.request_success("GET", f"/server/jobs/{urllib.parse.quote(job_id, safe='')}")
+
+    def server_version(self) -> ControlSuccessResponse:
+        return self.request_success("GET", "/admin/server-version")
+
+    def update_server(self) -> ControlSuccessResponse:
+        return self.request_success("POST", "/admin/update-server")
 
     def announce(
         self,

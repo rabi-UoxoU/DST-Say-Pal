@@ -3,15 +3,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
 from typing import Protocol
 
-from dst_say_pal.agent.bus import AgentEventBus
+from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverflowPolicy
 from dst_say_pal.agent.config import AgentHostConfig
 from dst_say_pal.agent.context import ContextWindow, redact_sensitive
 from dst_say_pal.agent.decision import MalformedDecisionError, ModelDecisionProvider
 from dst_say_pal.agent.events import CandidateEvent
 from dst_say_pal.agent.executor import ControlClientActionExecutor, MCPActionExecutor, dry_run_result
 from dst_say_pal.agent.policy import AgentPolicy
+from dst_say_pal.agent.plugins import AgentPlugin, PluginStatus
 from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
 
 
@@ -42,7 +44,7 @@ class AgentHost:
         context_window: ContextWindow | None = None,
         triggers: Sequence[AgentTrigger] = (),
         event_bus: AgentEventBus | None = None,
-        event_sources: Sequence[AgentEventSource] = (),
+        plugins: Sequence[AgentPlugin] = (),
         logger: logging.Logger | None = None,
     ) -> None:
         self.config = config or AgentHostConfig()
@@ -56,11 +58,25 @@ class AgentHost:
         )
         self.context_window = context_window
         self.triggers = tuple(triggers)
-        self.event_bus = event_bus
-        self.event_sources = tuple(event_sources)
+        self.plugins = tuple(plugins) if plugins else tuple(getattr(event_bus, "plugins", ()))
+        if event_bus is not None and plugins:
+            event_bus.plugins = self.plugins
+        self.event_bus = event_bus or AgentEventBus(
+            plugins=self.plugins,
+            state=self.state,
+            config=AgentEventBusConfig(
+                max_queue_size=self.config.event_queue_size,
+                overflow_policy=EventOverflowPolicy(self.config.event_overflow_policy),
+                plugin_timeout_seconds=self.config.plugin_timeout_seconds,
+                drain_on_shutdown=self.config.drain_event_bus_on_shutdown,
+            ),
+            context_window=self.context_window,
+            policy=self.policy,
+            executor=self.executor,
+        )
         self.logger = logger or logging.getLogger("dst_say_pal.agent.host")
         self._tasks: list[asyncio.Task[None]] = []
-        self._event_source_tasks: list[asyncio.Task[None]] = []
+        self._started_plugins: list[AgentPlugin] = []
         self._started = False
         self._stopping = False
 
@@ -73,36 +89,48 @@ class AgentHost:
             return
 
         self._stopping = False
-        self._started = True
-        if self.event_bus is not None:
+        try:
             await self.event_bus.start()
-        for source in self.event_sources:
-            task = asyncio.create_task(self._run_event_source(source))
-            self._event_source_tasks.append(task)
-        for trigger in self.triggers:
-            task = asyncio.create_task(self._run_trigger(trigger))
-            self._tasks.append(task)
+            for plugin in self.plugins:
+                await plugin.start()
+                self._started_plugins.append(plugin)
+            self._started = True
+            for trigger in self.triggers:
+                task = asyncio.create_task(self._run_trigger(trigger))
+                self._tasks.append(task)
 
-        all_tasks = [*self._event_source_tasks, *self._tasks]
-        if all_tasks:
-            await asyncio.sleep(0)
-            failed = next((task for task in all_tasks if task.done() and task.exception() is not None), None)
-            if failed is not None:
-                exc = failed.exception()
-                await self.shutdown()
-                if exc is not None:
-                    raise exc
+            if self._tasks:
+                await asyncio.sleep(0)
+                failed = next((task for task in self._tasks if task.done() and task.exception() is not None), None)
+                if failed is not None:
+                    exc = failed.exception()
+                    await self.shutdown()
+                    if exc is not None:
+                        raise exc
+        except Exception:
+            await self._cleanup_failed_start()
+            raise
+
+    async def _cleanup_failed_start(self) -> None:
+        self._stopping = True
+        for plugin in reversed(self._started_plugins):
+            try:
+                await plugin.stop()
+            except Exception:
+                self.logger.exception("agent plugin stop failed during startup cleanup")
+        self._started_plugins.clear()
+        try:
+            await self.event_bus.shutdown()
+        finally:
+            self.state.flush()
+            self._started = False
+            self._stopping = False
 
     async def shutdown(self) -> None:
-        if not self._started and not self._tasks:
+        if not self._started and not self._tasks and not self._started_plugins:
             return
 
         self._stopping = True
-        for source in self.event_sources:
-            try:
-                await source.stop()
-            except Exception:
-                self.logger.exception("agent event source stop failed")
         for trigger in self.triggers:
             try:
                 await trigger.stop()
@@ -111,15 +139,16 @@ class AgentHost:
 
         for task in self._tasks:
             task.cancel()
-        for task in self._event_source_tasks:
-            task.cancel()
-        all_tasks = [*self._event_source_tasks, *self._tasks]
-        if all_tasks:
-            await asyncio.gather(*all_tasks, return_exceptions=True)
-        if self.event_bus is not None:
-            await self.event_bus.shutdown()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        for plugin in reversed(self._started_plugins):
+            try:
+                await plugin.stop()
+            except Exception:
+                self.logger.exception("agent plugin stop failed")
+        self._started_plugins.clear()
+        await self.event_bus.shutdown()
         self._tasks.clear()
-        self._event_source_tasks.clear()
         self.state.flush()
         self._started = False
         self._stopping = False
@@ -185,12 +214,21 @@ class AgentHost:
             "implementation": "host",
             "trigger_count": len(self.triggers),
             "active_trigger_count": sum(1 for task in self._tasks if not task.done()),
-            "event_source_count": len(self.event_sources),
-            "active_event_source_count": sum(1 for task in self._event_source_tasks if not task.done()),
-            "event_bus": None if self.event_bus is None else self.event_bus.status(),
+            "event_bus": self.event_bus.status(),
+            "plugins": [self._plugin_status(plugin) for plugin in self.plugins],
             "config": self.config.to_safe_dict(),
             "state": self.state.snapshot(),
             "context": context_snapshot,
+        }
+
+    def _plugin_status(self, plugin: AgentPlugin) -> dict[str, Any]:
+        status = plugin.status()
+        if not isinstance(status, PluginStatus):
+            status = PluginStatus(state="unknown", details={"raw": status})
+        return {
+            "type": getattr(plugin, "type", type(plugin).__name__),
+            "name": getattr(plugin, "name", type(plugin).__name__),
+            **status.to_dict(),
         }
 
     async def _run_trigger(self, trigger: AgentTrigger) -> None:
@@ -202,17 +240,6 @@ class AgentHost:
             if not self._stopping:
                 self.logger.exception("agent trigger failed")
             raise
-
-    async def _run_event_source(self, source: AgentEventSource) -> None:
-        try:
-            await source.start()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            if not self._stopping:
-                self.logger.exception("agent event source failed")
-            raise
-
 
 def run_agent_pipeline(
     event: CandidateEvent,

@@ -38,7 +38,7 @@ def test_llm_plugin_converts_model_no_action_to_no_action_result() -> None:
     provider = FakeDecisionProvider([{"action": None, "rationale": "nothing useful"}])
     plugin = LLMDecisionPlugin(provider=provider, subscriptions=(CHAT_MESSAGE_EVENT,), allowed_actions=("dst_status",))
 
-    result = run(plugin.handle(chat_event(), plugin_context()))
+    result = run(plugin.on_message(chat_event(), plugin_context()))
 
     assert result == NoAction(reason="nothing useful")
     assert provider.calls[0]["event"]["event_id"] == "chat-1"
@@ -56,7 +56,7 @@ def test_llm_plugin_converts_model_action_to_proposed_action() -> None:
     )
     plugin = LLMDecisionPlugin(provider=provider, allowed_actions=("dst_announce",))
 
-    result = run(plugin.handle(chat_event(), plugin_context()))
+    result = run(plugin.on_message(chat_event(), plugin_context()))
 
     assert result == ProposedAction(
         action_name="dst_announce",
@@ -69,7 +69,7 @@ def test_llm_plugin_converts_malformed_model_response_to_audit_only() -> None:
     provider = FakeDecisionProvider([{"rationale": "missing action"}])
     plugin = LLMDecisionPlugin(provider=provider)
 
-    result = run(plugin.handle(chat_event(), plugin_context()))
+    result = run(plugin.on_message(chat_event(), plugin_context()))
 
     assert isinstance(result, AuditOnly)
     assert result.severity == "warning"

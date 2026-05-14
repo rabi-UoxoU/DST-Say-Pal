@@ -1,5 +1,4 @@
-master.json
-caves.json
+*.json
 references/
 .agent/
 AGENTS.md

@@ -15,7 +15,7 @@ class AuditPlugin:
     name = "audit"
     subscriptions = frozenset({"*"})
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> AuditOnly:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> AuditOnly:
         return AuditOnly(
             payload={
                 "summary": "recorded",
@@ -28,7 +28,7 @@ class NoActionPlugin:
     name = "noop"
     subscriptions = frozenset({"*"})
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
         return NoAction(reason="noop")
 
 

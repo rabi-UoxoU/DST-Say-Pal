@@ -139,16 +139,37 @@ uv run dst-say-pal-mcp --base-url http://127.0.0.1:8765 --timeout 420
 运行 Agent Host：
 
 ```bash
-uv run dst-say-pal-agent
-uv run dst-say-pal-agent --enable-periodic-observation
-uv run dst-say-pal-agent --disable-chat-trigger --enable-periodic-observation
-uv run dst-say-pal-agent --enable-event-bus
-uv run dst-say-pal-agent --enable-event-bus --event-queue-size 200 --event-overflow-policy drop_oldest
+uv run dst-say-pal-agent --config agent_config.json
+uv run dst-say-pal-agent --config agent_config.json --log-level DEBUG
 ```
 
-`run` 是默认模式，用于 long-running Agent Host 编排。未启用 Event Bus 时，它保持兼容的候选事件 pipeline：从 API raw chat log stream 和可选 periodic observation 触发事件，经过 Agent policy、decision provider 和 executor boundary 后才会调用已批准的 MCP-equivalent 动作。
+Agent Host 使用 JSON 配置文件启动。仓库提供 `agent_config.json.example` 作为起点；运行时配置只保留 config path 和 logging verbosity 这类顶层 CLI 选项。
 
-启用 `--enable-event-bus` 后，Agent Host 会启动内部 `AgentEventBus`、聊天事件源和插件 runtime，并常驻运行直到进程取消。Event Bus 使用进程内有界队列，不需要外部 broker。聊天源会订阅 `/server/stream/logs/chat` 的原始 `server_chat_log.txt` 行流，并在 Agent Host 内解析为 Agent Event；server log 源会通过受控 API stream/polling endpoint 接入。Agent Host 不应直接读取任意本地 `server_log.txt` 路径。
+Agent Host 始终使用内部 `AgentEventBus` 和 bus-native 插件 runtime。Event Bus 使用进程内有界队列，不需要外部 broker。插件通过 JSON `plugins` 数组启用；`type` 必须来自内置 registry，不支持外部 Python 模块、import path、entry point 或文件路径加载。
+
+最小配置示例：
+
+```json
+{
+  "api_base_url": "http://127.0.0.1:8765",
+  "state_path": ".state/dst-say-pal-agent.json",
+  "message_bus": {
+    "queue_size": 100,
+    "overflow_policy": "reject",
+    "plugin_timeout_seconds": 5.0,
+    "drain_on_shutdown": true
+  },
+  "plugins": [
+    {"type": "server_chat_log_source", "enabled": true},
+    {"type": "chat_command_rules", "enabled": true},
+    {
+      "type": "server_update_check",
+      "enabled": true,
+      "update_policy": "when_stopped"
+    }
+  ]
+}
+```
 
 Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知系统聊天公告解析为 `chat.system.*` 事件族：
 
@@ -160,58 +181,34 @@ Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知�
 
 未匹配玩家聊天或已知系统公告的 raw chat log 行会作为 `chat.system.uncategorized` 下发；Agent Host 不对这些 raw line 做噪声、无关或空行判断。插件可以订阅 `chat.system.*` 接收所有系统聊天事件，也可以订阅 `chat.system.join`、`chat.system.leave`、`chat.system.death`、`chat.system.skin` 或 `chat.system.uncategorized` 等具体事件类型。默认 chat command rules 仍只处理 `chat.message`，不会处理系统聊天事件。
 
-插件分两类：
+内置插件包括：
 
-- 规则插件：确定性匹配事件。例如默认规则插件支持 `!status` 聊天命令并返回 `ProposedAction("dst_status", {})`。
-- LLM 插件：通过配置的 `ModelDecisionProvider` 决策，并把模型 no-action/action/malformed response 转成 `NoAction`、`ProposedAction` 或 `AuditOnly`。
+- `server_chat_log_source`：从受控 API chat log stream 发布 chat events。
+- `server_log_source`：从受控 API server log endpoint 发布 server log events。
+- `chat_command_rules`：确定性匹配事件，例如 `!status` 聊天命令。
+- `llm_decision`：通过配置的 decision provider 生成结构化插件结果。
+- `server_update_check`：检测 DST Dedicated Server public build id，并按策略通知或更新。
 
-插件只返回结构化结果，不能拿到 executor/control client，也不能直接执行动作。所有 `ProposedAction` 仍必须经过 `AgentPolicy` 和 `MCPActionExecutor`/`ControlClientActionExecutor`；`NoAction` 和 `AuditOnly` 只写入审计。
+`server_update_check` 的 `update_policy` 支持：
 
-运行 diagnostic/stub mode：
+- `announce_only`：只按间隔向服务器 announce 版本过期，不执行 stop、update-server 或 start。
+- `when_stopped`：服务器运行时只 announce；检测到 server stopped 后调用 `/admin/update-server`。
+- `autorestart`：发送倒计时 announce，stop server，执行 update-server，随后 start server。
 
-```bash
-uv run dst-say-pal-agent --mode diagnostic
-uv run dst-say-pal-agent --mode diagnostic --action dst_status
-uv run dst-say-pal-agent --mode diagnostic --action none
-uv run dst-say-pal-agent --mode diagnostic --action dst_announce --announce-message "Hello from the agent host"
-```
-
-diagnostic mode 使用本地 `FakeDecisionProvider` 和 `FakeMCPActionExecutor` 构造单次候选事件，适合验证 Agent Host policy、decision parsing、audit 和 dry-run 执行结果，不需要真实 DST server 或 MCP server。
-
-Agent Host 默认是 dry-run：
-
-```bash
-uv run dst-say-pal-agent --mode diagnostic --action dst_status
-uv run dst-say-pal-agent --mode diagnostic --action dst_announce --announce-message "Hello from the agent host"
-uv run dst-say-pal-agent --mode diagnostic --execute --action dst_announce --announce-message "Execute through configured executor"
-```
-
-默认情况下，agent 命令不会执行会修改服务器状态的动作。`--execute` 只关闭 Agent policy 的 dry-run guard；动作仍必须在 allowlist 内，并通过 executor boundary 的参数校验和 API control client。Agent Host 不直接导入 runtime manager，不直接接触 DST 进程，也不暴露任意 Lua 执行能力。
+`server_update_check` 只支持 DST Dedicated Server app id `343050`。插件不会直接运行 SteamCMD、shell 命令或修改安装目录；更新动作通过本地控制 API `/admin/update-server` 执行，仍受 API 侧 server stopped 约束保护。
 
 Agent Host 主要配置字段和本地开发默认值：
 
-- `api_base_url` / `--api-base-url`：API base URL，默认 `http://127.0.0.1:8765`。
-- `enable_chat_trigger` / `--enable-chat-trigger`、`--disable-chat-trigger`：是否启用 chat stream trigger，默认启用。
-- `enable_periodic_observation` / `--enable-periodic-observation`、`--disable-periodic-observation`：是否启用周期性 status observation，默认关闭。
-- `enable_event_bus` / `--enable-event-bus`、`--disable-event-bus`：是否启用 Event Bus runtime，默认关闭。
-- `enable_chat_source` / `--enable-chat-source`、`--disable-chat-source`：Event Bus runtime 下是否启用 `/server/stream/logs/chat` raw chat log 源，默认启用。
-- `enable_server_log_source` / `--enable-server-log-source`、`--disable-server-log-source`：预留给未来 server log API 源，默认关闭；当前实现提供 provider protocol 和 fake provider 用于测试。
-- `event_queue_size` / `--event-queue-size`：Event Bus 有界队列大小，默认 `100`。
-- `event_overflow_policy` / `--event-overflow-policy`：队列满时的策略，支持 `reject`、`drop_oldest`、`drop_newest`，默认 `reject`。
-- `plugin_timeout_seconds` / `--plugin-timeout-seconds`：单个插件处理超时时间，默认 `5.0` 秒。
-- `drain_event_bus_on_shutdown` / `--drain-event-bus-on-shutdown`、`--cancel-event-bus-on-shutdown`：关闭时是否 drain pending events，默认 drain。
-- `enable_rule_plugins` / `--enable-rule-plugins`、`--disable-rule-plugins`：是否启用内置规则插件，默认启用。
-- `enable_llm_plugin` / `--enable-llm-plugin`、`--disable-llm-plugin`：是否启用 LLM 决策插件，默认关闭；需要提供真实 provider 才适合生产使用。
-- `observation_interval_seconds` / `--observation-interval-seconds`：周期性 observation 间隔，默认 `30.0` 秒。
-- `sustained_unhealthy_seconds` / `--sustained-unhealthy-seconds`：健康状态持续异常多久后生成 observation event，默认 `60.0` 秒。
-- `cooldown_seconds` / `--cooldown-seconds`：动作冷却时间，默认 `30.0` 秒。
-- `dry_run` / `--dry-run`、`--execute`：是否只产生 dry-run execution result，默认 `true`。
-- `mutating_actions_disabled` / `--disable-mutating-actions`、`--allow-mutating-actions`：是否禁用会修改服务器状态的动作，默认 `false`。
-- `state_path` / `--state-path`：可选 JSON 状态文件路径；默认不持久化，使用内存状态。
-- `action_allowlist` / `--action-allowlist`：允许的动作名，默认 `dst_announce,dst_start,dst_status`。
-- `ignored_players`、`ignored_messages`、`ignored_categories`：事件过滤配置，默认空。
-- `sensitive_action_policy`、`authorized_players`、`player_roles`、`authorized_roles`：敏感动作授权配置，默认空。
-- `max_actions_per_window`、`action_frequency_window_seconds`：动作频率限制，默认不限制动作数量，窗口为 `60.0` 秒。
+- `api_base_url`：本地控制 API base URL，默认 `http://127.0.0.1:8765`。
+- `state_path`：可选 JSON 状态文件路径。
+- `message_bus.queue_size`：Event Bus 有界队列大小，默认 `100`。
+- `message_bus.overflow_policy`：队列满时的策略，支持 `reject`、`drop_oldest`、`drop_newest`，默认 `reject`。
+- `message_bus.plugin_timeout_seconds`：单条消息 callback 超时时间，默认 `5.0` 秒。
+- `message_bus.drain_on_shutdown`：关闭时是否 drain pending events，默认 `true`。
+- `plugins[*].type`：内置插件类型。
+- `plugins[*].enabled`：是否启用该插件，省略时默认 `true`。
+- `plugins[*].name`：可选的人类可读实例名。
+- 插件专用字段保留在对应 `plugins` 数组项内，不放在 JSON 顶层，也不通过 CLI flags 配置。
 
 ## API Surface
 

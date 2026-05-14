@@ -6,7 +6,7 @@ from typing import Any
 
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
 from dst_say_pal.agent.log_events import LOBBY_DISCONNECT_CATEGORY
-from dst_say_pal.agent.plugins import AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
+from dst_say_pal.agent.plugins import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,15 +25,17 @@ class ChatCommandRule:
             raise ValueError("action_name must be non-empty")
 
 
-class ChatCommandRulePlugin:
+class ChatCommandRulePlugin(AgentPluginBase):
+    type = "chat_command_rules"
     name = "chat-command-rules"
     subscriptions = frozenset({CHAT_MESSAGE_EVENT})
 
     def __init__(self, rules: Sequence[ChatCommandRule], *, case_sensitive: bool = False) -> None:
+        super().__init__(plugin_type=self.type, name=self.name, subscriptions=self.subscriptions)
         self.rules = tuple(rules)
         self.case_sensitive = case_sensitive
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> PluginResult:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult:
         message = event.payload.get("message")
         if not isinstance(message, str) or not message.strip():
             return NoAction(reason="chat_message_missing")
@@ -66,14 +68,16 @@ class ServerLogConditionRule:
             raise ValueError("action_name must be non-empty when provided")
 
 
-class ServerLogConditionRulePlugin:
+class ServerLogConditionRulePlugin(AgentPluginBase):
+    type = "server_log_condition_rules"
     name = "server-log-condition-rules"
     subscriptions = frozenset({SERVER_LOG_CONDITION_EVENT})
 
     def __init__(self, rules: Sequence[ServerLogConditionRule]) -> None:
+        super().__init__(plugin_type=self.type, name=self.name, subscriptions=self.subscriptions)
         self.rules = tuple(rules)
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> PluginResult:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult:
         category = event.payload.get("category")
         if not isinstance(category, str) or not category:
             return NoAction(reason="server_log_category_missing")

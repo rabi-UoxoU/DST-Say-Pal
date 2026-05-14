@@ -7,7 +7,12 @@ from dst_say_pal.agent.bus import (
     EventOverflowPolicy,
     EventPublishResult,
 )
-from dst_say_pal.agent.config import AgentHostConfig
+from dst_say_pal.agent.config import (
+    AgentHostConfig,
+    MessageBusConfig,
+    PluginConfig,
+    load_agent_config,
+)
 from dst_say_pal.agent.decision import FakeDecisionProvider, ModelDecision, ModelDecisionProvider
 from dst_say_pal.agent.event_model import (
     CHAT_MESSAGE_EVENT,
@@ -73,6 +78,18 @@ from dst_say_pal.agent.plugins import (
     subscriptions_match,
     validate_plugin_result,
 )
+from dst_say_pal.agent.plugin_runtime import (
+    Clock,
+    ControlClientFactory,
+    DefaultClock,
+    EventPublisher,
+    PluginRuntime,
+    RunBlocking,
+    Sleep,
+    default_control_client_factory,
+    default_run_blocking,
+    default_sleep,
+)
 from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
 from dst_say_pal.agent.triggers import (
     ChatEventSource,
@@ -91,6 +108,8 @@ __all__ = [
     "AgentPolicyConfig",
     "AgentTrigger",
     "AgentHostConfig",
+    "MessageBusConfig",
+    "PluginConfig",
     "AgentPlugin",
     "AgentEvent",
     "AgentEventSource",
@@ -103,7 +122,11 @@ __all__ = [
     "ChatCommandRule",
     "ChatCommandRulePlugin",
     "ControlClientActionExecutor",
+    "ControlClientFactory",
+    "Clock",
+    "DefaultClock",
     "EmitEvent",
+    "EventPublisher",
     "EventOverflowPolicy",
     "EventPublishResult",
     "FakeDecisionProvider",
@@ -125,7 +148,9 @@ __all__ = [
     "PluginContext",
     "PluginResult",
     "PluginResultType",
+    "PluginRuntime",
     "ProposedAction",
+    "RunBlocking",
     "SERVER_LOG_CONDITION_EVENT",
     "SERVER_LOG_CATEGORY",
     "SERVER_LOG_MESSAGE_EVENT",
@@ -145,6 +170,7 @@ __all__ = [
     "ServerLogEventProvider",
     "ServerLogEventSource",
     "ServerLogRecord",
+    "Sleep",
     "WILDCARD_SUBSCRIPTION",
     "agent_event_from_candidate",
     "agent_event_from_chat_triggered_event",
@@ -153,6 +179,10 @@ __all__ = [
     "candidate_event_from_agent_event",
     "chat_agent_event_from_websocket_message",
     "classify_server_log_record",
+    "default_control_client_factory",
+    "default_run_blocking",
+    "default_sleep",
+    "load_agent_config",
     "plugin_subscribes_to",
     "raw_chat_agent_event_from_websocket_message",
     "server_log_record_to_agent_event",

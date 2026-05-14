@@ -22,7 +22,7 @@ from dst_say_pal.agent.observation import (
     normalize_status_response,
 )
 from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
-from dst_say_pal.agent.runner import main, run_once
+from dst_say_pal.agent.runner import main, parse_args, run_once
 from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
 from dst_say_pal.agent.triggers import ChatTrigger, chat_event_from_websocket_message, chat_websocket_url
 from dst_say_pal.control_client import ControlClientError
@@ -1349,17 +1349,12 @@ def test_agent_host_config_defaults_map_to_policy_config() -> None:
         ({"observation_interval_seconds": 0}, "observation_interval_seconds"),
         ({"sustained_unhealthy_seconds": -1}, "sustained_unhealthy_seconds"),
         ({"cooldown_seconds": -1}, "cooldown_seconds"),
-        ({"enable_chat_trigger": False, "enable_periodic_observation": False}, "at least one trigger"),
         ({"action_allowlist": frozenset()}, "action_allowlist"),
         ({"max_actions_per_window": 0}, "max_actions_per_window"),
         ({"action_frequency_window_seconds": 0}, "action_frequency_window_seconds"),
-        ({"event_queue_size": 0}, "event_queue_size"),
-        ({"event_overflow_policy": "discard"}, "event_overflow_policy"),
+        ({"event_queue_size": 0}, "message_bus.queue_size"),
+        ({"event_overflow_policy": "discard"}, "message_bus.overflow_policy"),
         ({"plugin_timeout_seconds": 0}, "plugin_timeout_seconds"),
-        (
-            {"enable_event_bus": True, "enable_chat_source": False, "enable_server_log_source": False},
-            "at least one event source",
-        ),
     ],
 )
 def test_agent_host_config_rejects_invalid_settings(kwargs, message: str) -> None:
@@ -1389,101 +1384,53 @@ def test_runner_main_defaults_to_long_running_mode_and_outputs_safe_config(capsy
     assert result["implementation"] == "host"
     assert result["trigger_count"] == 1
     assert result["config"]["api_base_url"] == "http://127.0.0.1:8765"
+    assert result["config"]["message_bus"]["queue_size"] == 100
+    assert result["config"]["plugins"] == []
     assert result["config"]["dry_run"] is True
     assert result["config"]["action_allowlist"] == ["dst_announce", "dst_start", "dst_status"]
     assert result["config"]["ignored_players"] == []
     assert result["config"]["sensitive_action_policy"] == []
 
 
-def test_runner_main_applies_long_running_cli_config(capsys, tmp_path: Path) -> None:
+def test_runner_main_applies_json_config_path(capsys, tmp_path: Path) -> None:
     state_path = tmp_path / "agent-state.json"
-    exit_code = main(
-        [
-            "--api-base-url",
-            "http://api.example.test:9999/",
-            "--disable-chat-trigger",
-            "--enable-periodic-observation",
-            "--observation-interval-seconds",
-            "5",
-            "--cooldown-seconds",
-            "2",
-            "--execute",
-            "--disable-mutating-actions",
-            "--state-path",
-            str(state_path),
-            "--action-allowlist",
-            "dst_status",
-            "--ignored-players",
-            "Wendy,Wilson",
-            "--ignored-messages",
-            "spoiler",
-            "--ignored-categories",
-            "periodic-observation",
-            "--sensitive-action-policy",
-            "dst_save",
-            "--authorized-players",
-            "Wendy",
-            "--player-roles",
-            "Wendy=admin|moderator",
-            "--authorized-roles",
-            "admin",
-            "--max-actions-per-window",
-            "3",
-            "--action-frequency-window-seconds",
-            "120",
-        ],
-        out=None,
+    config_path = tmp_path / "agent.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "api_base_url": "http://api.example.test:9999/",
+                "state_path": str(state_path),
+                "message_bus": {"queue_size": 3, "overflow_policy": "drop_newest"},
+                "plugins": [],
+            }
+        ),
+        encoding="utf-8",
     )
+
+    exit_code = main(["--config", str(config_path), "--log-level", "DEBUG"], out=None)
 
     result = json.loads(capsys.readouterr().out)
     assert exit_code == 0
-    assert result["config"] == {
-        "api_base_url": "http://api.example.test:9999",
-        "enable_chat_trigger": False,
-        "enable_periodic_observation": True,
-        "observation_interval_seconds": 5.0,
-        "sustained_unhealthy_seconds": 60.0,
-        "cooldown_seconds": 2.0,
-        "dry_run": False,
-        "mutating_actions_disabled": True,
-        "state_path": str(state_path),
-        "action_allowlist": ["dst_status"],
-        "ignored_players": ["Wendy", "Wilson"],
-        "ignored_messages": ["spoiler"],
-        "ignored_categories": ["periodic-observation"],
-        "sensitive_action_policy": ["dst_save"],
-        "authorized_players": ["Wendy"],
-        "player_roles": {"Wendy": ["admin", "moderator"]},
-        "authorized_roles": ["admin"],
-        "max_actions_per_window": 3,
-        "action_frequency_window_seconds": 120.0,
-        "enable_event_bus": False,
-        "enable_chat_source": True,
-        "enable_server_log_source": False,
-        "event_queue_size": 100,
-        "event_overflow_policy": "reject",
-        "plugin_timeout_seconds": 5.0,
-        "drain_event_bus_on_shutdown": True,
-        "enable_rule_plugins": True,
-        "enable_llm_plugin": False,
-    }
+    assert result["trigger_count"] == 0
+    assert result["config"]["api_base_url"] == "http://api.example.test:9999"
+    assert result["config"]["state_path"] == str(state_path)
+    assert result["config"]["message_bus"]["queue_size"] == 3
+    assert result["config"]["message_bus"]["overflow_policy"] == "drop_newest"
+    assert result["config"]["plugins"] == []
 
 
-def test_runner_main_rejects_invalid_long_running_cli_config() -> None:
-    with pytest.raises(ValueError, match="at least one trigger"):
-        main(["--disable-chat-trigger"])
+@pytest.mark.parametrize(
+    "legacy_flag",
+    ["--enable-event-bus", "--disable-event-bus", "--execute", "--dry-run", "--long-run"],
+)
+def test_agent_cli_rejects_legacy_flags(legacy_flag: str) -> None:
+    with pytest.raises(SystemExit):
+        parse_args([legacy_flag])
 
 
-def test_runner_main_keeps_diagnostic_dry_run_mode_and_outputs_json(capsys) -> None:
-    exit_code = main(["--mode", "diagnostic", "--player", "Wormwood", "--message", "hello"], out=None)
-
-    captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert exit_code == 0
-    assert result["status"] == "executed"
-    assert result["policy"]["dry_run"] is True
-    assert result["execution"]["dry_run"] is True
-    assert result["event"]["player"] == "Wormwood"
+def test_agent_cli_rejects_plugin_specific_flags() -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["--enable-llm-plugin"])
 
 
 def test_agent_package_does_not_expose_arbitrary_lua_or_runtime_execution_paths() -> None:

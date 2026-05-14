@@ -14,12 +14,13 @@ from dst_say_pal.agent.log_events import (
     SERVER_LOG_CATEGORY,
     SERVER_WARNING_CATEGORY,
     FakeServerLogEventProvider,
-    ServerLogEventSource,
     ServerLogRecord,
     classify_server_log_record,
     server_log_record_to_agent_event,
 )
+from dst_say_pal.agent.plugin_runtime import PluginRuntime
 from dst_say_pal.agent.plugins import NoAction, PluginContext
+from dst_say_pal.agent.server_log_source import ServerLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 
 
@@ -30,9 +31,21 @@ class RecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
         self.calls.append((event, context))
         return NoAction(reason="recorded")
+
+
+class PluginServerLogEventSource(ServerLogSourcePlugin):
+    def __init__(self, *, provider: FakeServerLogEventProvider, bus: AgentEventBus) -> None:
+        async def publish(event: AgentEvent):
+            return await bus.publish(event)
+
+        super().__init__(
+            runtime=PluginRuntime(publish=publish),
+            provider=provider,
+            poll_interval_seconds=0.01,
+        )
 
 
 def run(coro: Any) -> Any:
@@ -123,9 +136,14 @@ def test_fake_server_log_source_publishes_condition_events_to_bus() -> None:
                 ServerLogRecord(message="Player joined", event_id="log_2", line=2),
             ]
         )
-        source = ServerLogEventSource(provider=provider, bus=bus)
+        source = PluginServerLogEventSource(provider=provider, bus=bus)
         await bus.start()
         await source.start()
+        for _ in range(20):
+            if len(plugin.calls) == 2:
+                break
+            await asyncio.sleep(0.01)
+        await source.stop()
         await bus.shutdown()
         return plugin, state, bus.status()["metrics"]
 

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.config import AgentHostConfig
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.host import AgentHost
+from dst_say_pal.agent.plugins import NoAction, PluginContext, PluginStatus
 from dst_say_pal.agent.runner import LOG_FORMAT, build_long_running_host, configure_logging, main
 from dst_say_pal.agent.state import InMemoryAgentState
 
@@ -20,24 +23,58 @@ class FlushCountingState(InMemoryAgentState):
         self.flush_count += 1
 
 
-class FakeEventSource:
+class LifecyclePlugin:
+    type = "lifecycle"
+    subscriptions = frozenset({"chat.message"})
+
+    def __init__(self, name: str, bus: AgentEventBus, log: list[str], *, fail_start: bool = False) -> None:
+        self.name = name
+        self.bus = bus
+        self.log = log
+        self.fail_start = fail_start
+        self.started = False
+        self.stopped = False
+
+    async def start(self) -> None:
+        self.log.append(f"start:{self.name}:{self.bus.status()['status']}")
+        if self.fail_start:
+            raise RuntimeError(f"{self.name} failed")
+        self.started = True
+
+    async def stop(self) -> None:
+        self.log.append(f"stop:{self.name}:{self.bus.status()['status']}")
+        self.stopped = True
+
+    def status(self) -> PluginStatus:
+        return PluginStatus(state="running" if self.started and not self.stopped else "idle")
+
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+        return NoAction(reason="ok")
+
+
+class PublishOnStartPlugin:
+    type = "publish-on-start"
+    name = "publish-on-start"
+    subscriptions = frozenset()
+
     def __init__(self, bus: AgentEventBus, event: AgentEvent) -> None:
         self.bus = bus
         self.event = event
         self.started = False
         self.stopped = False
-        self._stop_event: asyncio.Event | None = None
 
     async def start(self) -> None:
         self.started = True
-        self._stop_event = asyncio.Event()
         await self.bus.publish(self.event)
-        await self._stop_event.wait()
 
     async def stop(self) -> None:
         self.stopped = True
-        if self._stop_event is not None:
-            self._stop_event.set()
+
+    def status(self) -> PluginStatus:
+        return PluginStatus(state="running" if self.started and not self.stopped else "idle")
+
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+        return NoAction(reason="source_plugin")
 
 
 def test_agent_configure_logging_uses_readable_terminal_format(monkeypatch) -> None:
@@ -56,8 +93,8 @@ def test_agent_configure_logging_uses_readable_terminal_format(monkeypatch) -> N
     assert LOG_FORMAT == "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 
-def test_agent_host_owns_event_bus_lifecycle_and_status_metrics() -> None:
-    async def scenario() -> tuple[FakeEventSource, dict[str, object], dict[str, object], InMemoryAgentState]:
+def test_agent_host_owns_event_bus_and_plugin_source_lifecycle() -> None:
+    async def scenario() -> tuple[PublishOnStartPlugin, dict[str, object], dict[str, object], InMemoryAgentState]:
         state = InMemoryAgentState()
         bus = AgentEventBus(state=state)
         event = AgentEvent.create(
@@ -67,13 +104,14 @@ def test_agent_host_owns_event_bus_lifecycle_and_status_metrics() -> None:
             payload={"message": "hello"},
             created_at=1.0,
         )
-        source = FakeEventSource(bus, event)
+        source = PublishOnStartPlugin(bus, event)
+        bus.plugins = (source,)
         host = AgentHost(
             config=AgentHostConfig(enable_event_bus=True),
             decision_provider=object(),  # type: ignore[arg-type]
             state=state,
             event_bus=bus,
-            event_sources=(source,),
+            plugins=(source,),
         )
 
         await host.start()
@@ -92,15 +130,13 @@ def test_agent_host_owns_event_bus_lifecycle_and_status_metrics() -> None:
     assert source.stopped is True
     assert state.has_processed("event-1")
     assert running["status"] == "running"
-    assert running["event_source_count"] == 1
-    assert running["active_event_source_count"] == 1
     assert running["event_bus"]["status"] == "running"  # type: ignore[index]
     assert running["event_bus"]["metrics"]["processed"] == 1  # type: ignore[index]
     assert stopped["status"] == "ready"
     assert stopped["event_bus"]["status"] == "stopped"  # type: ignore[index]
 
 
-def test_runner_builds_event_bus_host_with_chat_source_and_default_rule_plugin() -> None:
+def test_runner_builds_event_bus_host_with_default_rule_plugin_without_event_source() -> None:
     host = build_long_running_host(
         AgentHostConfig(
             enable_event_bus=True,
@@ -113,12 +149,78 @@ def test_runner_builds_event_bus_host_with_chat_source_and_default_rule_plugin()
 
     assert status["event_bus"] is not None
     assert status["event_bus"]["plugin_count"] == 1  # type: ignore[index]
-    assert status["event_source_count"] == 1
     assert status["trigger_count"] == 0
+    assert status["plugins"][0]["type"] == "chat_command_rules"  # type: ignore[index]
 
 
-def test_agent_host_run_until_cancelled_gracefully_stops_sources_and_flushes_state() -> None:
-    async def scenario() -> tuple[FakeEventSource, bool, FlushCountingState]:
+def test_agent_host_starts_bus_before_plugins_and_stops_plugins_before_bus() -> None:
+    async def scenario() -> tuple[list[str], dict[str, object], dict[str, object]]:
+        log: list[str] = []
+        state = FlushCountingState()
+        bus = AgentEventBus(state=state)
+        first = LifecyclePlugin("first", bus, log)
+        second = LifecyclePlugin("second", bus, log)
+        bus.plugins = (first, second)
+        host = AgentHost(
+            config=AgentHostConfig(enable_event_bus=True),
+            decision_provider=object(),  # type: ignore[arg-type]
+            state=state,
+            event_bus=bus,
+            plugins=(first, second),
+        )
+
+        await host.start()
+        running = host.status()
+        await host.shutdown()
+        stopped = host.status()
+        return log, running, stopped
+
+    log, running, stopped = asyncio.run(scenario())
+
+    assert log == [
+        "start:first:running",
+        "start:second:running",
+        "stop:second:running",
+        "stop:first:running",
+    ]
+    assert [plugin["state"] for plugin in running["plugins"]] == ["running", "running"]  # type: ignore[index]
+    assert stopped["event_bus"]["status"] == "stopped"  # type: ignore[index]
+
+
+def test_agent_host_cleans_up_started_plugins_and_bus_when_plugin_start_fails() -> None:
+    async def scenario() -> tuple[list[str], bool, bool, bool]:
+        log: list[str] = []
+        bus = AgentEventBus()
+        started = LifecyclePlugin("started", bus, log)
+        failing = LifecyclePlugin("failing", bus, log, fail_start=True)
+        bus.plugins = (started, failing)
+        host = AgentHost(
+            config=AgentHostConfig(enable_event_bus=True),
+            decision_provider=object(),  # type: ignore[arg-type]
+            event_bus=bus,
+            plugins=(started, failing),
+        )
+
+        try:
+            await host.start()
+        except RuntimeError:
+            pass
+        return log, started.stopped, bus.started, host.started
+
+    log, started_stopped, bus_started, host_started = asyncio.run(scenario())
+
+    assert log == [
+        "start:started:running",
+        "start:failing:running",
+        "stop:started:running",
+    ]
+    assert started_stopped is True
+    assert bus_started is False
+    assert host_started is False
+
+
+def test_agent_host_run_until_cancelled_gracefully_stops_plugins_and_flushes_state() -> None:
+    async def scenario() -> tuple[PublishOnStartPlugin, bool, FlushCountingState]:
         state = FlushCountingState()
         bus = AgentEventBus(state=state)
         event = AgentEvent.create(
@@ -128,13 +230,14 @@ def test_agent_host_run_until_cancelled_gracefully_stops_sources_and_flushes_sta
             payload={"message": "hello"},
             created_at=1.0,
         )
-        source = FakeEventSource(bus, event)
+        source = PublishOnStartPlugin(bus, event)
+        bus.plugins = (source,)
         host = AgentHost(
             config=AgentHostConfig(enable_event_bus=True),
             decision_provider=object(),  # type: ignore[arg-type]
             state=state,
             event_bus=bus,
-            event_sources=(source,),
+            plugins=(source,),
         )
 
         task = asyncio.create_task(host.run_until_cancelled())
@@ -156,7 +259,7 @@ def test_agent_host_run_until_cancelled_gracefully_stops_sources_and_flushes_sta
     assert state.flush_count >= 1
 
 
-def test_runner_main_handles_keyboard_interrupt_without_traceback(monkeypatch, caplog) -> None:
+def test_runner_main_handles_keyboard_interrupt_without_traceback(monkeypatch, caplog, tmp_path: Path) -> None:
     def raise_interrupt(_coro: object) -> None:
         close = getattr(_coro, "close", None)
         if close is not None:
@@ -164,9 +267,14 @@ def test_runner_main_handles_keyboard_interrupt_without_traceback(monkeypatch, c
         raise KeyboardInterrupt
 
     monkeypatch.setattr("dst_say_pal.agent.runner.asyncio.run", raise_interrupt)
+    config_path = tmp_path / "agent.json"
+    config_path.write_text(
+        json.dumps({"message_bus": {}, "plugins": [{"type": "chat_command_rules"}]}),
+        encoding="utf-8",
+    )
 
     with caplog.at_level("INFO", logger="dst_say_pal.agent"):
-        exit_code = main(["--enable-event-bus"])
+        exit_code = main(["--config", str(config_path)])
 
     assert exit_code == 0
     assert "stopped by interrupt" in caplog.text

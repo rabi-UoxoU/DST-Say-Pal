@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from dst_say_pal.agent.event_model import (
@@ -12,11 +14,13 @@ from dst_say_pal.agent.event_model import (
     AgentEvent,
 )
 from dst_say_pal.agent.plugins import (
+    AgentPluginBase,
     AuditOnly,
     EmitEvent,
     MalformedPluginResultError,
     NoAction,
     PluginContext,
+    PluginStatus,
     ProposedAction,
     plugin_subscribes_to,
     serialize_plugin_result,
@@ -49,6 +53,35 @@ def test_plugin_context_serializes_without_executor_boundary() -> None:
     }
     assert "executor" not in context.to_dict()
     assert "client" not in context.to_dict()
+
+
+def test_agent_plugin_base_defaults_to_idle_noop_lifecycle_and_no_message_handler() -> None:
+    async def scenario() -> tuple[AgentPluginBase, PluginStatus, NoAction]:
+        plugin = AgentPluginBase()
+        event = AgentEvent.create(
+            source="test",
+            type="test.event",
+            event_id="event-1",
+            correlation_id="corr-1",
+            payload={},
+            created_at=1.0,
+        )
+        context = PluginContext(correlation_id="corr-1")
+
+        await plugin.start()
+        status = plugin.status()
+        result = await plugin.on_message(event, context)
+        await plugin.stop()
+        return plugin, status, result
+
+    plugin, status, result = asyncio.run(scenario())
+
+    assert plugin.type == "agent_plugin"
+    assert plugin.name == "agent_plugin"
+    assert plugin.subscriptions == frozenset()
+    assert status == PluginStatus(state="idle")
+    assert status.to_dict() == {"state": "idle", "details": {}}
+    assert result == NoAction(reason="no_message_handler")
 
 
 def test_subscriptions_match_exact_source_wildcard_and_global_wildcard() -> None:

@@ -54,7 +54,7 @@ def test_chat_command_rule_plugin_returns_action_proposal_for_match() -> None:
         ]
     )
 
-    result = run(plugin.handle(chat_event("!status please"), plugin_context()))
+    result = run(plugin.on_message(chat_event("!status please"), plugin_context()))
 
     assert result == ProposedAction(
         action_name="dst_status",
@@ -66,7 +66,7 @@ def test_chat_command_rule_plugin_returns_action_proposal_for_match() -> None:
 def test_chat_command_rule_plugin_returns_no_action_for_unmatched_message() -> None:
     plugin = ChatCommandRulePlugin([ChatCommandRule(command="status", action_name="dst_status")])
 
-    result = run(plugin.handle(chat_event("hello"), plugin_context()))
+    result = run(plugin.on_message(chat_event("hello"), plugin_context()))
 
     assert result == NoAction(reason="no_chat_command_rule_matched")
 
@@ -82,7 +82,7 @@ def test_chat_command_rule_plugin_supports_static_action_arguments() -> None:
         ]
     )
 
-    result = run(plugin.handle(chat_event("!announce"), plugin_context()))
+    result = run(plugin.on_message(chat_event("!announce"), plugin_context()))
 
     assert result == ProposedAction(
         action_name="dst_announce",
@@ -101,7 +101,7 @@ def test_server_log_condition_rule_plugin_returns_audit_only_for_lobby_disconnec
         ]
     )
 
-    result = run(plugin.handle(server_log_event(), plugin_context()))
+    result = run(plugin.on_message(server_log_event(), plugin_context()))
 
     assert isinstance(result, AuditOnly)
     assert result.severity == "warning"
@@ -124,7 +124,7 @@ def test_server_log_condition_rule_plugin_can_return_action_proposal() -> None:
         ]
     )
 
-    result = run(plugin.handle(server_log_event(), plugin_context()))
+    result = run(plugin.on_message(server_log_event(), plugin_context()))
 
     assert result == ProposedAction(
         action_name="dst_announce",

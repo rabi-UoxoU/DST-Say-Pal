@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import pytest
+
+from dst_say_pal.agent.bus import EventPublishResult
+from dst_say_pal.agent.config import PluginConfig
+from dst_say_pal.agent.plugin_loader import PluginLoadError, load_plugins
+from dst_say_pal.agent.plugin_registry import BUILTIN_PLUGIN_TYPES
+from dst_say_pal.agent.plugin_runtime import PluginRuntime
+from dst_say_pal.agent.plugins import AgentPluginBase
+from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
+
+
+async def noop_publish(event) -> EventPublishResult:
+    return EventPublishResult(True, event.event_id, "queued")
+
+
+def runtime() -> PluginRuntime:
+    return PluginRuntime(publish=noop_publish)
+
+
+def test_builtin_registry_exposes_static_plugin_types() -> None:
+    assert {
+        "server_chat_log_source",
+        "server_log_source",
+        "chat_command_rules",
+        "llm_decision",
+        "server_update_check",
+    } <= BUILTIN_PLUGIN_TYPES
+
+
+def test_loader_preserves_order_and_skips_disabled_without_constructing() -> None:
+    constructed: list[str] = []
+
+    def factory(config: PluginConfig, plugin_runtime: PluginRuntime) -> AgentPluginBase:
+        constructed.append(config.name or config.type)
+        return AgentPluginBase(plugin_type=config.type, name=config.name or config.type)
+
+    plugins = load_plugins(
+        (
+            PluginConfig(type="test", name="first"),
+            PluginConfig(type="test", name="disabled", enabled=False),
+            PluginConfig(type="test", name="second"),
+        ),
+        runtime(),
+        registry={"test": factory},
+    )
+
+    assert [plugin.name for plugin in plugins] == ["first", "second"]
+    assert constructed == ["first", "second"]
+
+
+def test_loader_rejects_unknown_plugin_type_with_index_and_name() -> None:
+    with pytest.raises(PluginLoadError, match=r"index 0.*mystery.*unknown plugin type 'module.Plugin'"):
+        load_plugins((PluginConfig(type="module.Plugin", name="mystery"),), runtime(), registry={})
+
+
+def test_loader_wraps_factory_errors_with_type_index_and_name() -> None:
+    def factory(config: PluginConfig, plugin_runtime: PluginRuntime) -> AgentPluginBase:
+        raise ValueError("bad interval")
+
+    with pytest.raises(PluginLoadError, match=r"index 0.*broken.*type 'server_update_check'.*bad interval"):
+        load_plugins(
+            (PluginConfig(type="server_update_check", name="broken"),),
+            runtime(),
+            registry={"server_update_check": factory},
+        )
+
+
+def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
+    plugins = load_plugins(
+        (
+            PluginConfig(type="server_chat_log_source"),
+            PluginConfig(type="chat_command_rules", settings={"command": "status", "action_name": "dst_status"}),
+        ),
+        runtime(),
+    )
+
+    assert [plugin.type for plugin in plugins] == ["server_chat_log_source", "chat_command_rules"]
+    assert [plugin.name for plugin in plugins] == ["server-chat-log-source", "chat-command-rules"]
+    assert isinstance(plugins[0], ServerChatLogSourcePlugin)
+    assert plugins[0].status().details["url"] == "ws://127.0.0.1:8765/server/stream/logs/chat"
+    assert not hasattr(plugins[1], "wrapped")
+    assert hasattr(plugins[1], "on_message")
+    assert not hasattr(plugins[1], "handle")

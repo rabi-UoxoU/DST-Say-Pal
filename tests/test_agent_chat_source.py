@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -18,10 +19,11 @@ from dst_say_pal.agent.event_model import (
 )
 from dst_say_pal.agent.executor import FakeMCPActionExecutor
 from dst_say_pal.agent.plugin_rules import ChatCommandRule, ChatCommandRulePlugin
+from dst_say_pal.agent.plugin_runtime import PluginRuntime
 from dst_say_pal.agent.plugins import NoAction, PluginContext
+from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import (
-    ChatEventSource,
     chat_agent_event_from_websocket_message,
     chat_event_from_raw_log_message,
     chat_event_from_raw_log_payload,
@@ -39,7 +41,7 @@ class RecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
         self.calls.append((event, context))
         return NoAction(reason="recorded")
 
@@ -51,7 +53,7 @@ class SystemRecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
         self.calls.append((event, context))
         return NoAction(reason="recorded")
 
@@ -63,7 +65,7 @@ class SystemWildcardRecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
         self.calls.append((event, context))
         return NoAction(reason="recorded")
 
@@ -114,6 +116,34 @@ class FakeConnector:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+
+class PluginChatEventSource(ServerChatLogSourcePlugin):
+    def __init__(
+        self,
+        *,
+        api_base_url: str,
+        bus: AgentEventBus,
+        state: InMemoryAgentState,
+        connector: FakeConnector,
+        initial_backoff_seconds: float = 1.0,
+        max_backoff_seconds: float = 30.0,
+        sleeper=asyncio.sleep,
+    ) -> None:
+        async def publish(event: AgentEvent):
+            return await bus.publish(event)
+
+        super().__init__(
+            runtime=PluginRuntime(
+                publish=publish,
+                sleep=sleeper,
+                logger=logging.getLogger("dst_say_pal.agent.triggers"),
+            ),
+            api_base_url=api_base_url,
+            connector=connector,
+            initial_backoff_seconds=initial_backoff_seconds,
+            max_backoff_seconds=max_backoff_seconds,
+        )
 
 
 def run(coro: Any) -> Any:
@@ -243,7 +273,7 @@ def test_chat_event_source_publishes_chat_agent_event_to_bus() -> None:
         websocket = FakeWebSocket(
             [raw_chat_line("[00:00:01]: [Say] Wilson: hello", offset=10, detected_at=1.0)]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -279,7 +309,7 @@ def test_chat_event_source_publishes_raw_system_event_to_bus() -> None:
         websocket = FakeWebSocket(
             [raw_chat_line("[00:01:30]: [Join Announcement] 東風谷夜喵", offset=20, detected_at=2.0)]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -318,7 +348,7 @@ def test_chat_event_source_does_not_publish_system_event_as_chat_message() -> No
         assert expected_event is not None
         bus = AgentEventBus(plugins=(plugin,), state=state)
         websocket = FakeWebSocket([raw_payload])
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -356,7 +386,7 @@ def test_chat_event_source_default_chat_command_rule_plugin_does_not_handle_syst
         command_plugin = ChatCommandRulePlugin([ChatCommandRule(command="status", action_name="dst_status")])
         bus = AgentEventBus(plugins=(command_plugin,), state=state, executor=executor)
         websocket = FakeWebSocket([raw_payload])
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -397,7 +427,7 @@ def test_chat_event_source_dispatches_system_event_to_wildcard_system_subscripti
         websocket = FakeWebSocket(
             [raw_chat_line("[00:01:30]: [Join Announcement] 東風谷夜喵", offset=20, detected_at=2.0)]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -437,7 +467,7 @@ def test_chat_event_source_context_bounds_system_raw_line() -> None:
         websocket = FakeWebSocket(
             [raw_chat_line("[00:02:03]: [Shard Announcement] " + ("x" * 800), offset=20, detected_at=2.0)]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -478,7 +508,7 @@ def test_chat_event_source_skips_processed_raw_event_id() -> None:
         websocket = FakeWebSocket(
             [raw_chat_line("[00:01:30]: [Join Announcement] 東風谷夜喵", offset=20, detected_at=2.0)]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -512,7 +542,7 @@ def test_chat_event_source_replay_same_system_offset_dispatches_once() -> None:
         raw_payload = raw_chat_line("[00:01:30]: [Join Announcement] 東風谷夜喵", offset=20, detected_at=2.0)
         bus = AgentEventBus(plugins=(plugin,), state=state)
         websocket = FakeWebSocket([raw_payload, dict(raw_payload)])
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
             bus=bus,
             state=state,
@@ -564,7 +594,7 @@ def test_chat_event_source_reconnects_and_suppresses_duplicates() -> None:
             ]
         )
         connector = FakeConnector([first_socket, ConnectionError("disconnect"), second_socket])
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="https://api.example.test",
             bus=bus,
             state=state,
@@ -603,7 +633,7 @@ def test_chat_event_source_ignores_non_chat_raw_log_lines() -> None:
                 raw_chat_line("[00:00:02]: [Say] Wendy: actionable", offset=55),
             ]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -633,7 +663,7 @@ def test_chat_event_source_stop_closes_active_websocket() -> None:
         state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(plugin,), state=state)
         websocket = FakeWebSocket()
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -667,7 +697,7 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
                 )
             ]
         )
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -688,7 +718,9 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
     with caplog.at_level("INFO", logger="dst_say_pal.agent.triggers"):
         run(scenario())
 
-    published = [record for record in caplog.records if getattr(record, "agent_event", None) == "chat_event_published"]
+    published = [
+        record for record in caplog.records if getattr(record, "agent_event", None) == "server_chat_log_source_published"
+    ]
     assert len(published) == 1
     assert published[0].payload["event_id"].startswith("chat_")
     assert published[0].payload["correlation_id"] == f"corr-{published[0].payload['event_id']}"
@@ -701,12 +733,12 @@ def test_chat_event_source_logs_published_event_without_message_secrets(caplog) 
     assert "/home/agent" not in caplog.text
 
 
-def test_chat_event_source_logs_connected_diagnostic(caplog) -> None:
-    async def scenario() -> None:
+def test_chat_event_source_exposes_connected_diagnostic() -> None:
+    async def scenario() -> dict[str, Any]:
         state = InMemoryAgentState()
         bus = AgentEventBus(state=state)
         websocket = FakeWebSocket()
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -717,25 +749,23 @@ def test_chat_event_source_logs_connected_diagnostic(caplog) -> None:
         await bus.start()
         task = asyncio.create_task(source.start())
         await websocket.recv_started.wait()
+        status = source.status().to_dict()
         await source.stop()
         await asyncio.wait_for(task, timeout=1.0)
         await bus.shutdown()
+        return status
 
-    with caplog.at_level("INFO", logger="dst_say_pal.agent.triggers"):
-        run(scenario())
+    status = run(scenario())
 
-    connected = [
-        record for record in caplog.records if getattr(record, "agent_event", None) == "chat_event_source_connected"
-    ]
-    assert len(connected) == 1
-    assert connected[0].payload == {"url": "ws://api.example.test/server/stream/logs/chat"}
+    assert status["details"]["url"] == "ws://api.example.test/server/stream/logs/chat"
+    assert status["details"]["last_connection"] == "connected"
 
 
 def test_chat_event_source_logs_system_publish_diagnostics_with_correlation_and_category(caplog) -> None:
     async def scenario() -> AgentEvent:
         state = InMemoryAgentState()
         bus = AgentEventBus(state=state)
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -755,7 +785,9 @@ def test_chat_event_source_logs_system_publish_diagnostics_with_correlation_and_
     with caplog.at_level("INFO", logger="dst_say_pal.agent.triggers"):
         event = run(scenario())
 
-    published = [record for record in caplog.records if getattr(record, "agent_event", None) == "chat_event_published"]
+    published = [
+        record for record in caplog.records if getattr(record, "agent_event", None) == "server_chat_log_source_published"
+    ]
     assert len(published) == 1
     assert published[0].payload == {
         "event_id": event.event_id,
@@ -776,7 +808,7 @@ def test_chat_event_source_logs_publish_failure_with_redacted_diagnostics(caplog
     async def scenario() -> AgentEvent:
         state = InMemoryAgentState()
         bus = AgentEventBus(state=state, config=AgentEventBusConfig(max_queue_size=1))
-        source = ChatEventSource(
+        source = PluginChatEventSource(
             api_base_url="http://api.example.test",
             bus=bus,
             state=state,
@@ -800,7 +832,9 @@ def test_chat_event_source_logs_publish_failure_with_redacted_diagnostics(caplog
     with caplog.at_level("INFO", logger="dst_say_pal.agent.triggers"):
         event = run(scenario())
 
-    published = [record for record in caplog.records if getattr(record, "agent_event", None) == "chat_event_published"]
+    published = [
+        record for record in caplog.records if getattr(record, "agent_event", None) == "server_chat_log_source_published"
+    ]
     assert [record.payload["accepted"] for record in published] == [True, False]
     assert published[-1].payload == {
         "event_id": event.event_id,

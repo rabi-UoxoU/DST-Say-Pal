@@ -23,6 +23,18 @@ class MalformedPluginResultError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class PluginStatus:
+    state: str = "idle"
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "details": dict(self.details),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class PluginContext:
     correlation_id: str
     context: Mapping[str, Any] = field(default_factory=dict)
@@ -81,10 +93,49 @@ PluginResult: TypeAlias = NoAction | AuditOnly | ProposedAction | EmitEvent
 
 
 class AgentPlugin(Protocol):
+    type: str
     name: str
     subscriptions: frozenset[str]
 
-    async def handle(self, event: AgentEvent, context: PluginContext) -> PluginResult: ...
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    def status(self) -> PluginStatus: ...
+
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult: ...
+
+
+class AgentPluginBase:
+    type = "agent_plugin"
+    name = "agent_plugin"
+    subscriptions: frozenset[str] = frozenset()
+
+    def __init__(
+        self,
+        *,
+        plugin_type: str | None = None,
+        name: str | None = None,
+        subscriptions: frozenset[str] | None = None,
+    ) -> None:
+        if plugin_type is not None:
+            self.type = plugin_type
+        if name is not None:
+            self.name = name
+        if subscriptions is not None:
+            self.subscriptions = subscriptions
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def status(self) -> PluginStatus:
+        return PluginStatus(state="idle")
+
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult:
+        return NoAction(reason="no_message_handler")
 
 
 def plugin_subscribes_to(plugin: AgentPlugin, event_type: str) -> bool:

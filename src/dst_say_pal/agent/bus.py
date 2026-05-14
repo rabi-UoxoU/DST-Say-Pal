@@ -296,7 +296,7 @@ class AgentEventBus:
         )
         try:
             raw_result = await asyncio.wait_for(
-                plugin.handle(event, plugin_context),
+                plugin.on_message(event, plugin_context),
                 timeout=self.config.plugin_timeout_seconds,
             )
             result = validate_plugin_result(raw_result)

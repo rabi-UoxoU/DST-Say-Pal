@@ -102,6 +102,24 @@ def test_control_client_builds_json_post_request_and_sends_configured_timeout() 
     assert json.loads(request.data.decode("utf-8")) == {"message": "hello", "timeout": 5}
 
 
+def test_control_client_update_server_sends_empty_post_body() -> None:
+    opener = RecordingOpener(ConfigurableFakeHTTPResponse(200, b'{"updated": true}'))
+    client = ControlClient(base_url="http://api.example:9000", timeout=6.5, opener=opener)
+
+    response = client.update_server()
+
+    assert response == {"http_status": 200, "body": {"updated": True}}
+    assert len(opener.requests) == 1
+    request, data, timeout = opener.requests[0]
+    assert data is None
+    assert timeout == 6.5
+    assert request.get_full_url() == "http://api.example:9000/admin/update-server"
+    assert request.get_method() == "POST"
+    assert request.data is None
+    assert request.get_header("Accept") == "application/json"
+    assert request.get_header("Content-type") is None
+
+
 def test_control_client_maps_http_error_to_normalized_error() -> None:
     http_error = urllib.error.HTTPError(
         "http://api.example:9000/server/status",
@@ -115,6 +133,7 @@ def test_control_client_maps_http_error_to_normalized_error() -> None:
     with pytest.raises(ControlClientError) as exc_info:
         client.status()
 
+    assert exc_info.value.headers == {}
     assert exc_info.value.to_dict() == {
         "error": {
             "operation": "GET /server/status",
@@ -137,6 +156,7 @@ def test_control_client_maps_transport_error_without_leaking_exception_details()
         client.save()
 
     error = exc_info.value.to_dict()
+    assert exc_info.value.headers == {}
     assert error == {
         "error": {
             "operation": "POST /server/save",
@@ -146,6 +166,34 @@ def test_control_client_maps_transport_error_without_leaking_exception_details()
         }
     }
     assert "timed out" not in repr(error)
+
+
+def test_control_client_preserves_http_error_headers_without_exception_details() -> None:
+    http_error = urllib.error.HTTPError(
+        "http://api.example:9000/admin/update-server",
+        423,
+        "Locked",
+        hdrs={"Retry-After": "7", "X-Internal-Error": "do not expose exception repr"},
+        fp=io.BytesIO(b'{"detail": {"error": "update_server_locked"}}'),
+    )
+    client = ControlClient(base_url="http://api.example:9000", opener=ErrorOpener(http_error))
+
+    with pytest.raises(ControlClientError) as exc_info:
+        client.update_server()
+
+    assert exc_info.value.headers["Retry-After"] == "7"
+    assert exc_info.value.to_dict() == {
+        "error": {
+            "operation": "POST /admin/update-server",
+            "category": "upstream",
+            "endpoint": "/admin/update-server",
+            "error_type": "http_error",
+            "http_status": 423,
+            "body": {"detail": {"error": "update_server_locked"}},
+            "headers": {"Retry-After": "7", "X-Internal-Error": "do not expose exception repr"},
+        }
+    }
+    assert "HTTPError" not in repr(exc_info.value.to_dict())
 
 
 def test_control_client_rejects_invalid_success_json() -> None:
@@ -177,6 +225,8 @@ def test_control_client_rejects_invalid_success_json() -> None:
         ("start", (), {}, ("POST", "/server/start", {})),
         ("clear_queue", (), {}, ("POST", "/server/jobs/clear", {})),
         ("get_job", ("job/1",), {}, ("GET", "/server/jobs/job%2F1", None)),
+        ("server_version", (), {}, ("GET", "/admin/server-version", None)),
+        ("update_server", (), {}, ("POST", "/admin/update-server", None)),
         (
             "announce",
             ("hello",),

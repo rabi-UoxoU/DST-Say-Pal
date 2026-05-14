@@ -1,0 +1,41 @@
+{
+  "api_base_url": "http://127.0.0.1:8765",
+  "state_path": ".state/dst-say-pal-agent.json",
+  "message_bus": {
+    "queue_size": 100,
+    "overflow_policy": "reject",
+    "plugin_timeout_seconds": 5.0,
+    "drain_on_shutdown": true
+  },
+  "plugins": [
+    {
+      "type": "server_chat_log_source",
+      "name": "dst-chat-log",
+      "enabled": true
+    },
+    {
+      "type": "chat_command_rules",
+      "name": "status-command",
+      "enabled": true,
+      "rules": [
+        {
+          "command": "status",
+          "action_name": "dst_status"
+        }
+      ]
+    },
+    {
+      "type": "server_update_check",
+      "name": "dst-server-update-check",
+      "enabled": true,
+      "online_version_url": "https://api.steamcmd.net/v1/info/343050",
+      "check_interval_seconds": 3600,
+      "update_policy": "when_stopped",
+      "announce_interval_seconds": 300,
+      "lock_retry": {
+        "fallback_base_seconds": 60,
+        "jitter_seconds": 15
+      }
+    }
+  ]
+}
