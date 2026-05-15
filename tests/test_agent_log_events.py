@@ -20,9 +20,9 @@ from dst_say_pal.agent.log_events import (
     classify_server_log_record,
     server_log_record_to_agent_event,
 )
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import NoAction, PluginContext
-from dst_say_pal.agent.server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import NoAction, PluginContext
+from dst_say_pal.agent.plugin_server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 
 SERVER_LOG_PATH = "/tmp/server.log"

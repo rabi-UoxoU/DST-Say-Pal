@@ -6,7 +6,7 @@ from typing import Any
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.context import RAW_LOG_REPLACEMENT, SECRET_REPLACEMENT, ContextWindow
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
-from dst_say_pal.agent.plugins import AuditOnly, NoAction, PluginContext
+from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext
 from dst_say_pal.agent.state import InMemoryAgentState
 
 

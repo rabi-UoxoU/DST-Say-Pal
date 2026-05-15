@@ -51,18 +51,18 @@ from dst_say_pal.agent.log_events import (
     server_log_record_to_agent_event,
 )
 from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
-from dst_say_pal.agent.plugin_llm import (
+from dst_say_pal.agent.plugin_llm_decision import (
     LLMDecisionPlugin,
     build_llm_plugin_context,
     candidate_event_from_agent_event,
 )
-from dst_say_pal.agent.plugin_rules import (
+from dst_say_pal.agent.plugin_regex_rules import (
     ChatCommandRule,
     ChatCommandRulePlugin,
     ServerLogConditionRule,
     ServerLogConditionRulePlugin,
 )
-from dst_say_pal.agent.plugins import (
+from dst_say_pal.agent.plugins_core import (
     WILDCARD_SUBSCRIPTION,
     AgentPlugin,
     AuditOnly,
@@ -78,7 +78,7 @@ from dst_say_pal.agent.plugins import (
     subscriptions_match,
     validate_plugin_result,
 )
-from dst_say_pal.agent.plugin_runtime import (
+from dst_say_pal.agent.plugins_runtime import (
     Clock,
     ControlClientFactory,
     DefaultClock,

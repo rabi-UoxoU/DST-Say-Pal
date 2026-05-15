@@ -9,7 +9,7 @@ from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverf
 from dst_say_pal.agent.event_model import AgentEvent, TRUNCATION_MARKER
 from dst_say_pal.agent.executor import FakeMCPActionExecutor
 from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
-from dst_say_pal.agent.plugins import AuditOnly, EmitEvent, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugins_core import AuditOnly, EmitEvent, NoAction, PluginContext, ProposedAction
 from dst_say_pal.agent.state import InMemoryAgentState
 
 

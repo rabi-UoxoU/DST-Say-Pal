@@ -5,8 +5,8 @@ from typing import Any
 
 from dst_say_pal.agent.decision import FakeDecisionProvider
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
-from dst_say_pal.agent.plugin_llm import LLMDecisionPlugin, build_llm_plugin_context
-from dst_say_pal.agent.plugins import AuditOnly, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugin_llm_decision import LLMDecisionPlugin, build_llm_plugin_context
+from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext, ProposedAction
 
 
 def run(coro: Any) -> Any:

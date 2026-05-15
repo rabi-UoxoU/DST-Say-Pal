@@ -18,10 +18,10 @@ from dst_say_pal.agent.event_model import (
     TRUNCATION_MARKER,
 )
 from dst_say_pal.agent.executor import FakeMCPActionExecutor
-from dst_say_pal.agent.plugin_rules import ChatCommandRule, ChatCommandRulePlugin
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import NoAction, PluginContext
-from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
+from dst_say_pal.agent.plugin_regex_rules import ChatCommandRule, ChatCommandRulePlugin
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import NoAction, PluginContext
+from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import (
     chat_agent_event_from_websocket_message,

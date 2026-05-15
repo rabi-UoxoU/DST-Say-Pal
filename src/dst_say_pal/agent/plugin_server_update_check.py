@@ -11,8 +11,8 @@ from uuid import uuid4
 
 from dst_say_pal.agent.context import redact_sensitive
 from dst_say_pal.agent.event_model import AgentEvent, bound_agent_event_payload
-from dst_say_pal.agent.plugin_runtime import PluginRuntime, default_run_blocking
-from dst_say_pal.agent.plugins import AgentPluginBase, PluginStatus
+from dst_say_pal.agent.plugins_runtime import PluginRuntime, default_run_blocking
+from dst_say_pal.agent.plugins_core import AgentPluginBase, PluginStatus
 from dst_say_pal.control_client import ControlClientError
 
 

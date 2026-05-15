@@ -5,13 +5,13 @@ from typing import Any
 
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
 from dst_say_pal.agent.log_events import LOBBY_DISCONNECT_CATEGORY
-from dst_say_pal.agent.plugin_rules import (
+from dst_say_pal.agent.plugin_regex_rules import (
     ChatCommandRule,
     ChatCommandRulePlugin,
     ServerLogConditionRule,
     ServerLogConditionRulePlugin,
 )
-from dst_say_pal.agent.plugins import AuditOnly, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext, ProposedAction
 
 
 def run(coro: Any) -> Any:

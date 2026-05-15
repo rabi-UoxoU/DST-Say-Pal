@@ -8,7 +8,7 @@ from typing import Any
 
 from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverflowPolicy, EventPublishResult
 from dst_say_pal.agent.event_model import AgentEvent
-from dst_say_pal.agent.plugin_runtime import DefaultClock, PluginRuntime, default_run_blocking
+from dst_say_pal.agent.plugins_runtime import DefaultClock, PluginRuntime, default_run_blocking
 
 
 def make_event(event_id: str) -> AgentEvent:

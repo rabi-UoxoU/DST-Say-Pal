@@ -5,13 +5,13 @@ from typing import Any
 
 from dst_say_pal.agent.config import PluginConfig
 from dst_say_pal.agent.decision import FakeDecisionProvider
-from dst_say_pal.agent.plugin_llm import LLMDecisionPlugin
-from dst_say_pal.agent.plugin_rules import ChatCommandRule, ChatCommandRulePlugin
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import AgentPlugin, AgentPluginBase, PluginStatus
-from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
-from dst_say_pal.agent.server_log_source import ServerLogSourcePlugin
-from dst_say_pal.agent.server_update_check import ServerUpdateCheckConfig, ServerUpdateCheckPlugin
+from dst_say_pal.agent.plugin_llm_decision import LLMDecisionPlugin
+from dst_say_pal.agent.plugin_regex_rules import ChatCommandRule, ChatCommandRulePlugin
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import AgentPlugin, AgentPluginBase, PluginStatus
+from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
+from dst_say_pal.agent.plugin_server_log_source import ServerLogSourcePlugin
+from dst_say_pal.agent.plugin_server_update_check import ServerUpdateCheckConfig, ServerUpdateCheckPlugin
 
 
 PluginFactory = Callable[[PluginConfig, PluginRuntime], AgentPlugin]

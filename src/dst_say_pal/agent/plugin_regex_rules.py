@@ -6,7 +6,7 @@ from typing import Any
 
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
 from dst_say_pal.agent.log_events import LOBBY_DISCONNECT_CATEGORY
-from dst_say_pal.agent.plugins import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
+from dst_say_pal.agent.plugins_core import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
 
 
 @dataclass(frozen=True, slots=True)

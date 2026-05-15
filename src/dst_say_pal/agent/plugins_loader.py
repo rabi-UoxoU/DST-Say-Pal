@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 
 from dst_say_pal.agent.config import PluginConfig
-from dst_say_pal.agent.plugin_registry import BUILTIN_PLUGIN_REGISTRY, PluginFactory
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import AgentPlugin
+from dst_say_pal.agent.plugins_registry import BUILTIN_PLUGIN_REGISTRY, PluginFactory
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import AgentPlugin
 
 
 class PluginLoadError(ValueError):

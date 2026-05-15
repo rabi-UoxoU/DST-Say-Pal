@@ -9,7 +9,7 @@ from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.config import AgentHostConfig
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.host import AgentHost
-from dst_say_pal.agent.plugins import NoAction, PluginContext, PluginStatus
+from dst_say_pal.agent.plugins_core import NoAction, PluginContext, PluginStatus
 from dst_say_pal.agent.runner import LOG_FORMAT, build_long_running_host, configure_logging, main
 from dst_say_pal.agent.state import InMemoryAgentState
 

@@ -7,8 +7,8 @@ from typing import Any
 
 from dst_say_pal.agent.context import redact_sensitive
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import AgentPluginBase, PluginStatus
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import AgentPluginBase, PluginStatus
 from dst_say_pal.agent.triggers import (
     ChatWebSocket,
     ChatWebSocketConnector,

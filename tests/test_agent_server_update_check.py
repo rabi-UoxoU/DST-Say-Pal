@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 
 from dst_say_pal.agent.bus import EventPublishResult
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.server_update_check import (
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugin_server_update_check import (
     DEFAULT_ONLINE_VERSION_URL,
     LockRetryConfig,
     ServerUpdateCheckConfig,

@@ -13,7 +13,7 @@ from dst_say_pal.agent.event_model import AgentEvent, candidate_event_from_agent
 from dst_say_pal.agent.events import CandidateEvent
 from dst_say_pal.agent.executor import ControlClientActionExecutor, MCPActionExecutor, dry_run_result
 from dst_say_pal.agent.policy import AgentPolicy
-from dst_say_pal.agent.plugins import (
+from dst_say_pal.agent.plugins_core import (
     AgentPlugin,
     EmitEvent,
     MalformedPluginResultError,

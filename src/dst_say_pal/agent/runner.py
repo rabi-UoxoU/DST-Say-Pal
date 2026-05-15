@@ -22,8 +22,8 @@ from dst_say_pal.agent.executor import ControlClientActionExecutor, FakeMCPActio
 from dst_say_pal.agent.host import AgentHost, run_agent_pipeline
 from dst_say_pal.agent.observation import ObservationTrigger, StatusObservationProvider, SustainedConditionDetector
 from dst_say_pal.agent.policy import DEFAULT_ACTION_ALLOWLIST, AgentPolicy
-from dst_say_pal.agent.plugin_loader import load_plugins
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_loader import load_plugins
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import ChatTrigger
 from dst_say_pal.control_client import ControlClient

@@ -13,7 +13,7 @@ from dst_say_pal.agent.decision import MalformedDecisionError, ModelDecisionProv
 from dst_say_pal.agent.events import CandidateEvent
 from dst_say_pal.agent.executor import ControlClientActionExecutor, MCPActionExecutor, dry_run_result
 from dst_say_pal.agent.policy import AgentPolicy
-from dst_say_pal.agent.plugins import AgentPlugin, PluginStatus
+from dst_say_pal.agent.plugins_core import AgentPlugin, PluginStatus
 from dst_say_pal.agent.state import InMemoryAgentState
 
 

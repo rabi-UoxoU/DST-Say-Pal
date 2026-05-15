@@ -4,12 +4,12 @@ import pytest
 
 from dst_say_pal.agent.bus import EventPublishResult
 from dst_say_pal.agent.config import PluginConfig
-from dst_say_pal.agent.plugin_loader import PluginLoadError, load_plugins
-from dst_say_pal.agent.plugin_registry import BUILTIN_PLUGIN_TYPES
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import AgentPluginBase
-from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
-from dst_say_pal.agent.server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
+from dst_say_pal.agent.plugins_loader import PluginLoadError, load_plugins
+from dst_say_pal.agent.plugins_registry import BUILTIN_PLUGIN_TYPES
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import AgentPluginBase
+from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
+from dst_say_pal.agent.plugin_server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
 
 
 async def noop_publish(event) -> EventPublishResult:

@@ -13,7 +13,7 @@ from dst_say_pal.agent.event_model import (
     SYSTEM_CHAT_UNCATEGORIZED_EVENT,
     AgentEvent,
 )
-from dst_say_pal.agent.plugins import (
+from dst_say_pal.agent.plugins_core import (
     AgentPluginBase,
     AuditOnly,
     EmitEvent,

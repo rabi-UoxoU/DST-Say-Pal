@@ -7,7 +7,7 @@ from dst_say_pal.agent.context import redact_sensitive
 from dst_say_pal.agent.decision import MalformedDecisionError, ModelDecisionProvider
 from dst_say_pal.agent.event_model import AgentEvent
 from dst_say_pal.agent.events import CandidateEvent
-from dst_say_pal.agent.plugins import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
+from dst_say_pal.agent.plugins_core import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
 
 
 class LLMDecisionPlugin(AgentPluginBase):

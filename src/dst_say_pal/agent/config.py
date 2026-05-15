@@ -325,7 +325,7 @@ def load_agent_config(
         raise ValueError(f"unknown top-level field {key!r} in agent JSON config")
 
     if known_plugin_types is None:
-        from dst_say_pal.agent.plugin_registry import BUILTIN_PLUGIN_TYPES
+        from dst_say_pal.agent.plugins_registry import BUILTIN_PLUGIN_TYPES
 
         known_plugin_types = BUILTIN_PLUGIN_TYPES
 

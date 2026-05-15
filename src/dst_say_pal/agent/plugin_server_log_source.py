@@ -15,8 +15,8 @@ from dst_say_pal.agent.log_events import (
     ServerLogRecord,
     server_log_record_to_agent_event,
 )
-from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.plugins import AgentPluginBase, PluginStatus
+from dst_say_pal.agent.plugins_runtime import PluginRuntime
+from dst_say_pal.agent.plugins_core import AgentPluginBase, PluginStatus
 from dst_say_pal.agent.triggers import ChatWebSocket, ChatWebSocketConnector, default_websocket_connector
 
 
