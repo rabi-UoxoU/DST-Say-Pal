@@ -23,7 +23,7 @@ from dst_say_pal.agent.observation import (
 )
 from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
 from dst_say_pal.agent.runner import main, parse_args, run_once
-from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
+from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import ChatTrigger, chat_event_from_websocket_message, chat_websocket_url
 from dst_say_pal.control_client import ControlClientError
 
@@ -845,38 +845,38 @@ def test_dry_run_records_structured_execution_without_calling_executor() -> None
     assert state.get_cursor("chat-triggered") == event.event_id
 
 
-def test_json_file_agent_state_starts_when_file_is_missing(tmp_path: Path) -> None:
-    path = tmp_path / "missing-agent-state.json"
-
-    state = JsonFileAgentState.load(path)
-
-    assert state.has_processed("anything") is False
-    assert state.conservative_mode is False
-    assert path.exists() is False
-
-
-def test_json_file_agent_state_saves_and_loads_core_state(tmp_path: Path) -> None:
-    path = tmp_path / "agent-state.json"
-    state = JsonFileAgentState.load(path, clock=lambda: 100.0, max_audit_records=1)
+def test_in_memory_agent_state_tracks_core_state_without_creating_files(tmp_path: Path) -> None:
+    state = InMemoryAgentState(clock=lambda: 100.0)
 
     state.mark_processed("chat-1", cursor_name="chat-triggered")
     state.set_cooldown("action:dst_announce:global", 30)
-    state.record_audit(correlation_id="corr-old", event_id="old", stage="decision", outcome={"status": "old"})
-    state.record_audit(correlation_id="corr-new", event_id="chat-1", stage="execution", outcome={"status": "executed"})
+    state.record_audit(correlation_id="corr-1", event_id="chat-1", stage="execution", outcome={"status": "executed"})
+    state.flush()
 
-    loaded = JsonFileAgentState.load(path, clock=lambda: 105.0)
-
-    assert loaded.has_processed("chat-1") is True
-    assert loaded.get_cursor("chat-triggered") == "chat-1"
-    assert loaded.cooldown_remaining("action:dst_announce:global") == 25.0
-    assert [(record.event_id, record.stage) for record in loaded.audit_log] == [("chat-1", "execution")]
-    assert not list(tmp_path.glob("*.tmp"))
+    assert state.has_processed("chat-1") is True
+    assert state.get_cursor("chat-triggered") == "chat-1"
+    assert state.cooldown_remaining("action:dst_announce:global") == 30.0
+    assert [(record.event_id, record.stage) for record in state.audit_log] == [("chat-1", "execution")]
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_agent_host_uses_persistent_state_across_restart(tmp_path: Path) -> None:
-    path = tmp_path / "agent-state.json"
-    event = ChatTriggeredEvent.create(player="Wendy", message="announce", chat_event_id="persistent-chat")
-    config = AgentHostConfig(state_path=path, cooldown_seconds=0, dry_run=False)
+def test_in_memory_agent_state_does_not_restore_runtime_state_across_instances() -> None:
+    first = InMemoryAgentState(clock=lambda: 100.0)
+    first.mark_processed("chat-1", cursor_name="chat-triggered")
+    first.set_cooldown("action:dst_announce:global", 30)
+    first.record_audit(correlation_id="corr-1", event_id="chat-1", stage="execution", outcome={"status": "executed"})
+
+    restarted = InMemoryAgentState(clock=lambda: 105.0)
+
+    assert restarted.has_processed("chat-1") is False
+    assert restarted.get_cursor("chat-triggered") is None
+    assert restarted.cooldown_remaining("action:dst_announce:global") == 0.0
+    assert restarted.audit_log == []
+
+
+def test_agent_host_uses_process_local_state_across_restart() -> None:
+    event = ChatTriggeredEvent.create(player="Wendy", message="announce", chat_event_id="process-local-chat")
+    config = AgentHostConfig(cooldown_seconds=0, dry_run=False)
     first_host = AgentHost(
         config=config,
         decision_provider=FakeDecisionProvider([{"action": {"name": "dst_announce", "arguments": {"message": "first"}}}]),
@@ -886,38 +886,16 @@ def test_agent_host_uses_persistent_state_across_restart(tmp_path: Path) -> None
     first_result = first_host.process_event(event)
     second_host = AgentHost(
         config=config,
-        decision_provider=FakeDecisionProvider([{"action": {"name": "dst_announce", "arguments": {"message": "duplicate"}}}]),
+        decision_provider=FakeDecisionProvider([{"action": {"name": "dst_announce", "arguments": {"message": "second"}}}]),
         executor=FakeMCPActionExecutor(),
     )
     second_result = second_host.process_event(event)
 
     assert first_result["status"] == "executed"
-    assert second_result["status"] == "denied"
-    assert second_result["policy"]["reason"] == "duplicate_event"
-
-
-def test_json_file_agent_state_corrupt_file_enters_conservative_mode(tmp_path: Path) -> None:
-    path = tmp_path / "agent-state.json"
-    path.write_text("{not-json", encoding="utf-8")
-    state = JsonFileAgentState.load(path)
-    event = ChatTriggeredEvent.create(player="Wendy", message="announce", chat_event_id="corrupt-chat")
-    provider = FakeDecisionProvider([{"action": {"name": "dst_announce", "arguments": {"message": "blocked"}}}])
-    executor = FakeMCPActionExecutor()
-
-    result = run_once(
-        event,
-        decision_provider=provider,
-        executor=executor,
-        policy=AgentPolicy(AgentPolicyConfig(dry_run=False, cooldown_seconds=0)),
-        state=state,
-    )
-
-    assert state.conservative_mode is True
-    assert state.load_error is not None
-    assert state.audit_log[0].stage == "state_load"
-    assert result["status"] == "denied"
-    assert result["policy"]["reason"] == "conservative_mode"
-    assert executor.calls == []
+    assert second_result["status"] == "executed"
+    assert first_host.state is not second_host.state
+    assert first_host.state.has_processed(event.event_id) is True
+    assert second_host.state.has_processed(event.event_id) is True
 
 
 def test_agent_host_process_event_uses_existing_pipeline_entrypoint() -> None:
@@ -1390,16 +1368,16 @@ def test_runner_main_defaults_to_long_running_mode_and_outputs_safe_config(capsy
     assert result["config"]["action_allowlist"] == ["dst_announce", "dst_start", "dst_status"]
     assert result["config"]["ignored_players"] == []
     assert result["config"]["sensitive_action_policy"] == []
+    assert "state_path" not in result["config"]
+    assert result["state"]["backend"] == "InMemoryAgentState"
 
 
 def test_runner_main_applies_json_config_path(capsys, tmp_path: Path) -> None:
-    state_path = tmp_path / "agent-state.json"
     config_path = tmp_path / "agent.json"
     config_path.write_text(
         json.dumps(
             {
                 "api_base_url": "http://api.example.test:9999/",
-                "state_path": str(state_path),
                 "message_bus": {"queue_size": 3, "overflow_policy": "drop_newest"},
                 "plugins": [],
             }
@@ -1413,10 +1391,24 @@ def test_runner_main_applies_json_config_path(capsys, tmp_path: Path) -> None:
     assert exit_code == 0
     assert result["trigger_count"] == 0
     assert result["config"]["api_base_url"] == "http://api.example.test:9999"
-    assert result["config"]["state_path"] == str(state_path)
+    assert "state_path" not in result["config"]
     assert result["config"]["message_bus"]["queue_size"] == 3
     assert result["config"]["message_bus"]["overflow_policy"] == "drop_newest"
     assert result["config"]["plugins"] == []
+    assert result["state"]["backend"] == "InMemoryAgentState"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["agent.json"]
+
+
+def test_production_agent_code_does_not_reference_persistent_state_backend() -> None:
+    agent_sources = sorted((PROJECT_ROOT / "src" / "dst_say_pal" / "agent").glob("*.py"))
+    matches: dict[str, list[str]] = {}
+    for source in agent_sources:
+        text = source.read_text(encoding="utf-8")
+        hits = [needle for needle in ("JsonFileAgentState", "state_path") if needle in text]
+        if hits:
+            matches[str(source.relative_to(PROJECT_ROOT))] = hits
+
+    assert matches == {}
 
 
 @pytest.mark.parametrize(

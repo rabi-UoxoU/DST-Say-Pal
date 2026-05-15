@@ -24,7 +24,7 @@ from dst_say_pal.agent.observation import ObservationTrigger, StatusObservationP
 from dst_say_pal.agent.policy import DEFAULT_ACTION_ALLOWLIST, AgentPolicy
 from dst_say_pal.agent.plugin_loader import load_plugins
 from dst_say_pal.agent.plugin_runtime import PluginRuntime
-from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
+from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import ChatTrigger
 from dst_say_pal.control_client import ControlClient
 
@@ -201,9 +201,7 @@ def build_default_plugins(config: AgentHostConfig, runtime: PluginRuntime) -> tu
 
 
 def _state_from_config(config: AgentHostConfig) -> InMemoryAgentState:
-    if config.state_path is None:
-        return InMemoryAgentState()
-    return JsonFileAgentState.load(config.state_path)
+    return InMemoryAgentState()
 
 
 def _config_from_args(args: argparse.Namespace) -> AgentHostConfig:

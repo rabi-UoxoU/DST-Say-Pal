@@ -14,7 +14,7 @@ from dst_say_pal.agent.events import CandidateEvent
 from dst_say_pal.agent.executor import ControlClientActionExecutor, MCPActionExecutor, dry_run_result
 from dst_say_pal.agent.policy import AgentPolicy
 from dst_say_pal.agent.plugins import AgentPlugin, PluginStatus
-from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
+from dst_say_pal.agent.state import InMemoryAgentState
 
 
 EventSink = Callable[[CandidateEvent], Awaitable[dict[str, object]] | dict[str, object] | None]
@@ -51,11 +51,7 @@ class AgentHost:
         self.decision_provider = decision_provider
         self.executor = executor or ControlClientActionExecutor()
         self.policy = policy or AgentPolicy(self.config.to_policy_config())
-        self.state = state or (
-            JsonFileAgentState.load(self.config.state_path)
-            if self.config.state_path is not None
-            else InMemoryAgentState()
-        )
+        self.state = state or InMemoryAgentState()
         self.context_window = context_window
         self.triggers = tuple(triggers)
         self.plugins = tuple(plugins) if plugins else tuple(getattr(event_bus, "plugins", ()))

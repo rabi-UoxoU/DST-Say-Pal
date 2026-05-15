@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dst_say_pal.agent.config import PluginConfig, load_agent_config
+from dst_say_pal.agent.config import AgentHostConfig, PluginConfig, load_agent_config
 
 
 def write_config(path: Path, payload: object) -> Path:
@@ -18,7 +18,6 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
         tmp_path / "agent.json",
         {
             "api_base_url": "http://api.example.test:9999/",
-            "state_path": str(tmp_path / "agent-state.json"),
             "message_bus": {
                 "queue_size": 7,
                 "overflow_policy": "drop_oldest",
@@ -44,7 +43,7 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
     config = load_agent_config(path)
 
     assert config.api_base_url == "http://api.example.test:9999"
-    assert config.state_path == tmp_path / "agent-state.json"
+    assert not hasattr(config, "state_path")
     assert config.message_bus.queue_size == 7
     assert config.message_bus.overflow_policy == "drop_oldest"
     assert config.message_bus.plugin_timeout_seconds == 1.5
@@ -62,6 +61,12 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
             settings={"subscriptions": ["dst.chat.message"]},
         ),
     )
+
+
+def test_agent_host_config_safe_dict_does_not_expose_runtime_state_path() -> None:
+    safe_config = AgentHostConfig().to_safe_dict()
+
+    assert "state_path" not in safe_config
 
 
 def test_load_agent_config_rejects_message_bus_enabled(tmp_path: Path) -> None:

@@ -90,7 +90,7 @@ from dst_say_pal.agent.plugin_runtime import (
     default_run_blocking,
     default_sleep,
 )
-from dst_say_pal.agent.state import InMemoryAgentState, JsonFileAgentState
+from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import (
     ChatEventSource,
     ChatTrigger,
@@ -134,7 +134,6 @@ __all__ = [
     "FakeServerLogEventProvider",
     "INTERNAL_DIAGNOSTIC_EVENT",
     "InMemoryAgentState",
-    "JsonFileAgentState",
     "LOBBY_DISCONNECT_CATEGORY",
     "LLMDecisionPlugin",
     "MCPActionExecutor",

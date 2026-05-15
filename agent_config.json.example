@@ -1,6 +1,5 @@
 {
   "api_base_url": "http://127.0.0.1:8765",
-  "state_path": ".state/dst-say-pal-agent.json",
   "message_bus": {
     "queue_size": 100,
     "overflow_policy": "reject",
@@ -11,6 +10,11 @@
     {
       "type": "server_chat_log_source",
       "name": "dst-chat-log",
+      "enabled": true
+    },
+    {
+      "type": "server_log_source",
+      "name": "dst-server-log",
       "enabled": true
     },
     {

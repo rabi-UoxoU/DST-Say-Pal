@@ -9,6 +9,7 @@ from dst_say_pal.agent.plugin_registry import BUILTIN_PLUGIN_TYPES
 from dst_say_pal.agent.plugin_runtime import PluginRuntime
 from dst_say_pal.agent.plugins import AgentPluginBase
 from dst_say_pal.agent.server_chat_log_source import ServerChatLogSourcePlugin
+from dst_say_pal.agent.server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
 
 
 async def noop_publish(event) -> EventPublishResult:
@@ -71,15 +72,28 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
     plugins = load_plugins(
         (
             PluginConfig(type="server_chat_log_source"),
+            PluginConfig(type="server_log_source"),
             PluginConfig(type="chat_command_rules", settings={"command": "status", "action_name": "dst_status"}),
         ),
         runtime(),
     )
 
-    assert [plugin.type for plugin in plugins] == ["server_chat_log_source", "chat_command_rules"]
-    assert [plugin.name for plugin in plugins] == ["server-chat-log-source", "chat-command-rules"]
+    assert [plugin.type for plugin in plugins] == [
+        "server_chat_log_source",
+        "server_log_source",
+        "chat_command_rules",
+    ]
+    assert [plugin.name for plugin in plugins] == [
+        "server-chat-log-source",
+        "server-log-source",
+        "chat-command-rules",
+    ]
     assert isinstance(plugins[0], ServerChatLogSourcePlugin)
     assert plugins[0].status().details["url"] == "ws://127.0.0.1:8765/server/stream/logs/chat"
-    assert not hasattr(plugins[1], "wrapped")
-    assert hasattr(plugins[1], "on_message")
-    assert not hasattr(plugins[1], "handle")
+    assert isinstance(plugins[1], ServerLogSourcePlugin)
+    assert plugins[1].status().details["url"] == "ws://127.0.0.1:8765/server/stream/logs/server"
+    assert "?" not in plugins[1].status().details["url"]
+    assert not isinstance(getattr(plugins[1], "provider", None), ApiServerLogEventProvider)
+    assert not hasattr(plugins[2], "wrapped")
+    assert hasattr(plugins[2], "on_message")
+    assert not hasattr(plugins[2], "handle")

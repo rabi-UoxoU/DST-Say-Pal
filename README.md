@@ -147,12 +147,13 @@ Agent Host 使用 JSON 配置文件启动。仓库提供 `agent_config.json.exam
 
 Agent Host 始终使用内部 `AgentEventBus` 和 bus-native 插件 runtime。Event Bus 使用进程内有界队列，不需要外部 broker。插件通过 JSON `plugins` 数组启用；`type` 必须来自内置 registry，不支持外部 Python 模块、import path、entry point 或文件路径加载。
 
+Agent 运行状态只保存在当前进程内，不再读取或写入运行状态文件。进程重启后，已处理事件 ID、事件源 cursor、cooldown 和 audit history 都不会恢复；chat log stream 和 server log stream 默认都从订阅建立后产生的新日志开始发布事件。
+
 最小配置示例：
 
 ```json
 {
   "api_base_url": "http://127.0.0.1:8765",
-  "state_path": ".state/dst-say-pal-agent.json",
   "message_bus": {
     "queue_size": 100,
     "overflow_policy": "reject",
@@ -161,6 +162,7 @@ Agent Host 始终使用内部 `AgentEventBus` 和 bus-native 插件 runtime。Ev
   },
   "plugins": [
     {"type": "server_chat_log_source", "enabled": true},
+    {"type": "server_log_source", "enabled": true},
     {"type": "chat_command_rules", "enabled": true},
     {
       "type": "server_update_check",
@@ -184,7 +186,7 @@ Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知�
 内置插件包括：
 
 - `server_chat_log_source`：从受控 API chat log stream 发布 chat events。
-- `server_log_source`：从受控 API server log endpoint 发布 server log events。
+- `server_log_source`：从受控 API server log stream 发布 server log events。
 - `chat_command_rules`：确定性匹配事件，例如 `!status` 聊天命令。
 - `llm_decision`：通过配置的 decision provider 生成结构化插件结果。
 - `server_update_check`：检测 DST Dedicated Server public build id，并按策略通知或更新。
@@ -200,7 +202,6 @@ Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知�
 Agent Host 主要配置字段和本地开发默认值：
 
 - `api_base_url`：本地控制 API base URL，默认 `http://127.0.0.1:8765`。
-- `state_path`：可选 JSON 状态文件路径。
 - `message_bus.queue_size`：Event Bus 有界队列大小，默认 `100`。
 - `message_bus.overflow_policy`：队列满时的策略，支持 `reject`、`drop_oldest`、`drop_newest`，默认 `reject`。
 - `message_bus.plugin_timeout_seconds`：单条消息 callback 超时时间，默认 `5.0` 秒。

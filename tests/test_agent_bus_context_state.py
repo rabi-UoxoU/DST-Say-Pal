@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import Any
 
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.context import RAW_LOG_REPLACEMENT, SECRET_REPLACEMENT, ContextWindow
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
 from dst_say_pal.agent.plugins import AuditOnly, NoAction, PluginContext
-from dst_say_pal.agent.state import JsonFileAgentState
+from dst_say_pal.agent.state import InMemoryAgentState
 
 
 class AuditPlugin:
@@ -102,26 +101,47 @@ def test_event_bus_state_and_context_do_not_leak_plugin_raw_logs() -> None:
     assert RAW_LOG_REPLACEMENT in serialized
 
 
-def test_event_bus_persistent_state_suppresses_duplicate_after_restart(tmp_path: Path) -> None:
-    async def first_run(path: Path) -> None:
-        state = JsonFileAgentState.load(path)
+def test_event_bus_process_local_state_suppresses_duplicate_within_process() -> None:
+    async def scenario() -> tuple[dict[str, object], dict[str, object], InMemoryAgentState]:
+        state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
         await bus.start()
-        await bus.publish(chat_event("chat-persisted"))
+        first = await bus.publish(chat_event("chat-process-local"))
+        second = await bus.publish(chat_event("chat-process-local"))
         await bus.shutdown()
+        return first.to_dict(), second.to_dict(), state
 
-    async def second_run(path: Path) -> tuple[dict[str, object], JsonFileAgentState]:
-        state = JsonFileAgentState.load(path)
+    first, second, state = run(scenario())
+
+    assert first["accepted"] is True
+    assert second["accepted"] is False
+    assert second["reason"] == "duplicate"
+    assert state.has_processed("chat-process-local")
+    assert state.get_cursor("chat-triggered") == "chat-process-local"
+
+
+def test_event_bus_process_local_state_does_not_suppress_duplicate_after_restart() -> None:
+    async def first_run() -> InMemoryAgentState:
+        state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
-        result = await bus.publish(chat_event("chat-persisted"))
+        await bus.start()
+        await bus.publish(chat_event("chat-after-restart"))
+        await bus.shutdown()
+        return state
+
+    async def second_run() -> tuple[dict[str, object], InMemoryAgentState]:
+        state = InMemoryAgentState()
+        bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
+        await bus.start()
+        result = await bus.publish(chat_event("chat-after-restart"))
         await bus.shutdown()
         return result.to_dict(), state
 
-    state_path = tmp_path / "agent-state.json"
-    run(first_run(state_path))
-    result, restored_state = run(second_run(state_path))
+    previous_state = run(first_run())
+    result, restarted_state = run(second_run())
 
-    assert result["accepted"] is False
-    assert result["reason"] == "duplicate"
-    assert restored_state.has_processed("chat-persisted")
-    assert restored_state.get_cursor("chat-triggered") == "chat-persisted"
+    assert result["accepted"] is True
+    assert previous_state is not restarted_state
+    assert previous_state.has_processed("chat-after-restart")
+    assert restarted_state.has_processed("chat-after-restart")
+    assert restarted_state.get_cursor("chat-triggered") == "chat-after-restart"

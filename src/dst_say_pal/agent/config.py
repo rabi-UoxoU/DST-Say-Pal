@@ -17,7 +17,7 @@ DEFAULT_EVENT_QUEUE_SIZE = 100
 DEFAULT_PLUGIN_TIMEOUT_SECONDS = 5.0
 MESSAGE_BUS_OVERFLOW_POLICIES = frozenset({"reject", "drop_oldest", "drop_newest"})
 
-_ALLOWED_TOP_LEVEL_CONFIG_KEYS = frozenset({"api_base_url", "state_path", "message_bus", "plugins"})
+_ALLOWED_TOP_LEVEL_CONFIG_KEYS = frozenset({"api_base_url", "message_bus", "plugins"})
 _REJECTED_TOP_LEVEL_CONFIG_KEYS = frozenset(
     {
         "dry_run",
@@ -131,7 +131,6 @@ class PluginConfig:
 @dataclass(frozen=True, slots=True)
 class AgentHostConfig:
     api_base_url: str = DEFAULT_API_BASE_URL
-    state_path: Path | None = None
     message_bus: MessageBusConfig | None = None
     plugins: tuple[PluginConfig, ...] = ()
 
@@ -165,8 +164,6 @@ class AgentHostConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "api_base_url", self.api_base_url.rstrip("/"))
-        if self.state_path is not None and not isinstance(self.state_path, Path):
-            object.__setattr__(self, "state_path", Path(self.state_path))
         message_bus = self.message_bus or MessageBusConfig(
             queue_size=self.event_queue_size,
             overflow_policy=self.event_overflow_policy,
@@ -243,7 +240,6 @@ class AgentHostConfig:
     def to_safe_dict(self) -> dict[str, object]:
         return {
             "api_base_url": self.api_base_url,
-            "state_path": None if self.state_path is None else str(self.state_path),
             "message_bus": self.message_bus.to_safe_dict() if self.message_bus is not None else None,
             "plugins": [plugin.to_safe_dict() for plugin in self.plugins],
             "enable_chat_trigger": self.enable_chat_trigger,
@@ -338,7 +334,6 @@ def load_agent_config(
 
     return AgentHostConfig(
         api_base_url=_parse_api_base_url(raw_config.get("api_base_url", DEFAULT_API_BASE_URL)),
-        state_path=_parse_optional_path(raw_config.get("state_path")),
         message_bus=message_bus,
         plugins=plugins,
         enable_chat_trigger=False,
@@ -353,14 +348,6 @@ def _parse_api_base_url(value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("api_base_url must be a non-empty string")
     return value.strip()
-
-
-def _parse_optional_path(value: object) -> Path | None:
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("state_path must be a non-empty string when provided")
-    return Path(value)
 
 
 def _parse_message_bus_config(raw_message_bus: object) -> MessageBusConfig:
