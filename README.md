@@ -208,7 +208,6 @@ Agent Host 主要配置字段和本地开发默认值：
 - `message_bus.drain_on_shutdown`：关闭时是否 drain pending events，默认 `true`。
 - `plugins[*].type`：内置插件类型。
 - `plugins[*].enabled`：是否启用该插件，省略时默认 `true`。
-- `plugins[*].name`：可选的人类可读实例名。
 - 插件专用字段保留在对应 `plugins` 数组项内，不放在 JSON 顶层，也不通过 CLI flags 配置。
 
 ## API Surface

@@ -9,17 +9,14 @@
   "plugins": [
     {
       "type": "server_chat_log_source",
-      "name": "dst-chat-log",
       "enabled": true
     },
     {
       "type": "server_log_source",
-      "name": "dst-server-log",
       "enabled": true
     },
     {
       "type": "chat_command_rules",
-      "name": "status-command",
       "enabled": true,
       "rules": [
         {
@@ -30,7 +27,6 @@
     },
     {
       "type": "server_update_check",
-      "name": "dst-server-update-check",
       "enabled": true,
       "online_version_url": "https://api.steamcmd.net/v1/info/343050",
       "check_interval_seconds": 3600,

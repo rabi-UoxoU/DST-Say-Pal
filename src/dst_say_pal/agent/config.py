@@ -73,7 +73,7 @@ _REJECTED_TOP_LEVEL_CONFIG_KEYS = frozenset(
         "subscriptions",
     }
 )
-_PLUGIN_CONFIG_RESERVED_KEYS = frozenset({"type", "name", "enabled", "settings"})
+_PLUGIN_CONFIG_RESERVED_KEYS = frozenset({"type", "enabled", "settings"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +103,6 @@ class MessageBusConfig:
 @dataclass(frozen=True, slots=True)
 class PluginConfig:
     type: str
-    name: str | None = None
     enabled: bool = True
     settings: Mapping[str, object] = field(default_factory=dict)
 
@@ -111,10 +110,6 @@ class PluginConfig:
         if not isinstance(self.type, str) or not self.type.strip():
             raise ValueError("plugin type must not be empty")
         object.__setattr__(self, "type", self.type.strip())
-        if self.name is not None:
-            if not isinstance(self.name, str) or not self.name.strip():
-                raise ValueError("plugin name must be a non-empty string when provided")
-            object.__setattr__(self, "name", self.name.strip())
         if not isinstance(self.enabled, bool):
             raise ValueError("plugin enabled must be a boolean")
         object.__setattr__(self, "settings", dict(self.settings))
@@ -122,7 +117,6 @@ class PluginConfig:
     def to_safe_dict(self) -> dict[str, object]:
         return {
             "type": self.type,
-            "name": self.name,
             "enabled": self.enabled,
             "settings": dict(self.settings),
         }
@@ -398,16 +392,12 @@ def _parse_plugin_configs(
         if known_types is not None and plugin_type not in known_types:
             raise ValueError(f"{label} has unknown plugin type {plugin_type!r}")
 
-        name = raw_plugin.get("name")
-        if name is not None and (not isinstance(name, str) or not name.strip()):
-            raise ValueError(f"{label} name must be a non-empty string when provided")
         enabled = _parse_bool(raw_plugin.get("enabled", True), f"{label} enabled")
 
         settings = _parse_plugin_settings(raw_plugin, label)
         plugins.append(
             PluginConfig(
                 type=plugin_type,
-                name=name.strip() if isinstance(name, str) else None,
                 enabled=enabled,
                 settings=settings,
             )
@@ -429,9 +419,6 @@ def _parse_plugin_settings(raw_plugin: Mapping[str, object], label: str) -> dict
 
 
 def _plugin_item_label(index: int, raw_plugin: object) -> str:
-    name = raw_plugin.get("name") if isinstance(raw_plugin, Mapping) else None
-    if isinstance(name, str) and name.strip():
-        return f"plugin item at index {index} (name={name.strip()!r})"
     return f"plugin item at index {index}"
 
 

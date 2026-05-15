@@ -34,14 +34,15 @@ def test_loader_preserves_order_and_skips_disabled_without_constructing() -> Non
     constructed: list[str] = []
 
     def factory(config: PluginConfig, plugin_runtime: PluginRuntime) -> AgentPluginBase:
-        constructed.append(config.name or config.type)
-        return AgentPluginBase(plugin_type=config.type, name=config.name or config.type)
+        label = str(config.settings["label"])
+        constructed.append(label)
+        return AgentPluginBase(plugin_type=config.type, name=label)
 
     plugins = load_plugins(
         (
-            PluginConfig(type="test", name="first"),
-            PluginConfig(type="test", name="disabled", enabled=False),
-            PluginConfig(type="test", name="second"),
+            PluginConfig(type="test", settings={"label": "first"}),
+            PluginConfig(type="test", enabled=False, settings={"label": "disabled"}),
+            PluginConfig(type="test", settings={"label": "second"}),
         ),
         runtime(),
         registry={"test": factory},
@@ -51,18 +52,18 @@ def test_loader_preserves_order_and_skips_disabled_without_constructing() -> Non
     assert constructed == ["first", "second"]
 
 
-def test_loader_rejects_unknown_plugin_type_with_index_and_name() -> None:
-    with pytest.raises(PluginLoadError, match=r"index 0.*mystery.*unknown plugin type 'module.Plugin'"):
-        load_plugins((PluginConfig(type="module.Plugin", name="mystery"),), runtime(), registry={})
+def test_loader_rejects_unknown_plugin_type_with_index_and_type() -> None:
+    with pytest.raises(PluginLoadError, match=r"index 0.*unknown plugin type 'module.Plugin'"):
+        load_plugins((PluginConfig(type="module.Plugin", settings={"name": "mystery"}),), runtime(), registry={})
 
 
-def test_loader_wraps_factory_errors_with_type_index_and_name() -> None:
+def test_loader_wraps_factory_errors_with_type_and_index() -> None:
     def factory(config: PluginConfig, plugin_runtime: PluginRuntime) -> AgentPluginBase:
         raise ValueError("bad interval")
 
-    with pytest.raises(PluginLoadError, match=r"index 0.*broken.*type 'server_update_check'.*bad interval"):
+    with pytest.raises(PluginLoadError, match=r"index 0.*type 'server_update_check'.*bad interval"):
         load_plugins(
-            (PluginConfig(type="server_update_check", name="broken"),),
+            (PluginConfig(type="server_update_check", settings={"name": "broken"}),),
             runtime(),
             registry={"server_update_check": factory},
         )
@@ -74,6 +75,7 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
             PluginConfig(type="server_chat_log_source"),
             PluginConfig(type="server_log_source"),
             PluginConfig(type="chat_command_rules", settings={"command": "status", "action_name": "dst_status"}),
+            PluginConfig(type="server_update_check", settings={"name": "configured-update-name"}),
         ),
         runtime(),
     )
@@ -82,11 +84,13 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
         "server_chat_log_source",
         "server_log_source",
         "chat_command_rules",
+        "server_update_check",
     ]
     assert [plugin.name for plugin in plugins] == [
         "server-chat-log-source",
         "server-log-source",
         "chat-command-rules",
+        "server-update-check",
     ]
     assert isinstance(plugins[0], ServerChatLogSourcePlugin)
     assert plugins[0].status().details["url"] == "ws://127.0.0.1:8765/server/stream/logs/chat"

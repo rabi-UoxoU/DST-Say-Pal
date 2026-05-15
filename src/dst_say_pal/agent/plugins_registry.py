@@ -41,10 +41,7 @@ def create_chat_command_rules_plugin(config: PluginConfig, runtime: PluginRuntim
     case_sensitive = settings.get("case_sensitive", False)
     if not isinstance(case_sensitive, bool):
         raise ValueError("case_sensitive must be a boolean")
-    plugin = ChatCommandRulePlugin(rules, case_sensitive=case_sensitive)
-    if config.name is not None:
-        plugin.name = config.name
-    return plugin
+    return ChatCommandRulePlugin(rules, case_sensitive=case_sensitive)
 
 
 def create_llm_decision_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
@@ -57,14 +54,11 @@ def create_llm_decision_plugin(config: PluginConfig, runtime: PluginRuntime) -> 
         isinstance(item, str) for item in allowed_actions
     ):
         raise ValueError("allowed_actions must be an array of strings")
-    plugin = LLMDecisionPlugin(
+    return LLMDecisionPlugin(
         provider=FakeDecisionProvider(),
         subscriptions=tuple(subscriptions),
         allowed_actions=tuple(allowed_actions),
     )
-    if config.name is not None:
-        plugin.name = config.name
-    return plugin
 
 
 def create_server_chat_log_source_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
@@ -74,7 +68,7 @@ def create_server_chat_log_source_plugin(config: PluginConfig, runtime: PluginRu
         api_base_url = runtime.control_client_factory().base_url
     if not isinstance(api_base_url, str) or not api_base_url.strip():
         raise ValueError("api_base_url must be a non-empty string")
-    plugin = ServerChatLogSourcePlugin(
+    return ServerChatLogSourcePlugin(
         runtime=runtime,
         api_base_url=api_base_url,
         initial_backoff_seconds=_positive_float(
@@ -86,14 +80,11 @@ def create_server_chat_log_source_plugin(config: PluginConfig, runtime: PluginRu
             "max_backoff_seconds",
         ),
     )
-    if config.name is not None:
-        plugin.name = config.name
-    return plugin
 
 
 def create_server_log_source_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
     settings = config.settings
-    plugin = ServerLogSourcePlugin(
+    return ServerLogSourcePlugin(
         runtime=runtime,
         poll_interval_seconds=_positive_float(
             settings.get("poll_interval_seconds", 1.0),
@@ -105,15 +96,12 @@ def create_server_log_source_plugin(config: PluginConfig, runtime: PluginRuntime
             "max_excerpt_length",
         ),
     )
-    if config.name is not None:
-        plugin.name = config.name
-    return plugin
 
 
 def create_server_update_check_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
     plugin = ServerUpdateCheckPlugin(
         config=ServerUpdateCheckConfig.from_settings(
-            name=config.name or "server-update-check",
+            name="server-update-check",
             settings=config.settings,
         ),
         runtime=runtime,
@@ -122,7 +110,7 @@ def create_server_update_check_plugin(config: PluginConfig, runtime: PluginRunti
 
 
 def create_placeholder_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
-    return PlaceholderPlugin(plugin_type=config.type, name=config.name or config.type)
+    return PlaceholderPlugin(plugin_type=config.type, name=config.type)
 
 
 def _parse_chat_command_rule(raw_rule: object, index: int) -> ChatCommandRule:

@@ -27,7 +27,6 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
             "plugins": [
                 {
                     "type": "chat_command_rules",
-                    "name": "chat-rules",
                     "command": "status",
                     "action_name": "dst_status",
                 },
@@ -51,7 +50,6 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
     assert config.plugins == (
         PluginConfig(
             type="chat_command_rules",
-            name="chat-rules",
             enabled=True,
             settings={"command": "status", "action_name": "dst_status"},
         ),
@@ -67,6 +65,16 @@ def test_agent_host_config_safe_dict_does_not_expose_runtime_state_path() -> Non
     safe_config = AgentHostConfig().to_safe_dict()
 
     assert "state_path" not in safe_config
+
+
+def test_plugin_config_safe_dict_does_not_expose_configured_name() -> None:
+    safe_config = PluginConfig(type="chat_command_rules", settings={"name": "custom"}).to_safe_dict()
+
+    assert safe_config == {
+        "type": "chat_command_rules",
+        "enabled": True,
+        "settings": {"name": "custom"},
+    }
 
 
 def test_load_agent_config_rejects_message_bus_enabled(tmp_path: Path) -> None:
@@ -94,14 +102,26 @@ def test_load_agent_config_rejects_missing_or_malformed_plugins(tmp_path: Path) 
         load_agent_config(path)
 
 
-def test_load_agent_config_malformed_plugin_error_includes_index_and_name(tmp_path: Path) -> None:
+def test_load_agent_config_malformed_plugin_error_includes_index_and_field(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "agent.json",
         {"message_bus": {}, "plugins": [{"name": "broken-plugin", "type": "  "}]},
     )
 
-    with pytest.raises(ValueError, match=r"index 0.*broken-plugin.*type"):
+    with pytest.raises(ValueError, match=r"index 0.*type"):
         load_agent_config(path)
+
+
+def test_load_agent_config_keeps_name_as_regular_plugin_setting(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "agent.json",
+        {"message_bus": {}, "plugins": [{"type": "chat_command_rules", "name": "custom"}]},
+    )
+
+    config = load_agent_config(path)
+
+    assert config.plugins[0].settings["name"] == "custom"
+    assert not hasattr(config.plugins[0], "name")
 
 
 def test_load_agent_config_rejects_unknown_plugin_type_by_default(tmp_path: Path) -> None:
@@ -116,3 +136,16 @@ def test_load_agent_config_can_optionally_reject_unknown_plugin_type(tmp_path: P
 
     with pytest.raises(ValueError, match="unknown plugin type"):
         load_agent_config(path, known_plugin_types={"chat_command_rules"})
+
+
+def test_agent_config_example_loads() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "agent_config.json.example"
+
+    config = load_agent_config(config_path)
+
+    assert [plugin.type for plugin in config.plugins] == [
+        "server_chat_log_source",
+        "server_log_source",
+        "chat_command_rules",
+        "server_update_check",
+    ]

@@ -38,6 +38,4 @@ def load_plugins(
 
 
 def _plugin_label(index: int, plugin_config: PluginConfig) -> str:
-    if plugin_config.name:
-        return f"plugin item at index {index} (name={plugin_config.name!r})"
     return f"plugin item at index {index}"
