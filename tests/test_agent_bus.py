@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Mapping
 from typing import Any
 
 from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverflowPolicy
 from dst_say_pal.agent.event_model import AgentEvent, TRUNCATION_MARKER
-from dst_say_pal.agent.executor import FakeMCPActionExecutor
-from dst_say_pal.agent.policy import AgentPolicy, AgentPolicyConfig
-from dst_say_pal.agent.plugins_core import AuditOnly, EmitEvent, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
 from dst_say_pal.agent.state import InMemoryAgentState
 
 
@@ -19,24 +16,24 @@ class RecordingPlugin:
         *,
         name: str = "recording",
         subscriptions: frozenset[str] = frozenset({"chat.message"}),
-        result: object | None = None,
+        ack: object | None = None,
         fail: Exception | None = None,
         wait_forever: bool = False,
     ) -> None:
         self.name = name
         self.subscriptions = subscriptions
-        self.result = result or NoAction(reason="recorded")
+        self.ack = ack or PluginAck.accepted(reason="recorded")
         self.fail = fail
         self.wait_forever = wait_forever
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> object:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> object:
         self.calls.append((event, context))
         if self.wait_forever:
             await asyncio.Event().wait()
         if self.fail is not None:
             raise self.fail
-        return self.result
+        return self.ack
 
 
 def make_event(event_id: str, *, type: str = "chat.message", source: str = "chat") -> AgentEvent:
@@ -71,7 +68,8 @@ def test_publish_dispatches_to_matching_plugins_and_updates_state_cursor() -> No
     assert [event.event_id for event, _context in plugin.calls] == ["event-1"]
     assert state.has_processed("event-1")
     assert state.get_cursor("chat") == "event-1"
-    assert state.audit_log[-1].outcome["result"]["result_type"] == "no_action"
+    assert state.audit_log[-1].outcome["ack"]["status"] == "accepted"
+    assert state.audit_log[-1].outcome["ack"]["reason"] == "recorded"
 
 
 def test_dispatch_filters_plugins_by_subscription() -> None:
@@ -90,13 +88,13 @@ def test_dispatch_filters_plugins_by_subscription() -> None:
     assert skipped.calls == []
 
 
-def test_dispatch_uses_on_message_not_legacy_handle() -> None:
-    class OnMessageOnlyPlugin(RecordingPlugin):
+def test_dispatch_uses_accept_event_not_legacy_handle() -> None:
+    class AcceptEventPlugin(RecordingPlugin):
         async def handle(self, event: AgentEvent, context: PluginContext) -> object:
             raise AssertionError("legacy handle should not be called")
 
-    async def scenario() -> tuple[OnMessageOnlyPlugin, dict[str, Any]]:
-        plugin = OnMessageOnlyPlugin()
+    async def scenario() -> tuple[AcceptEventPlugin, dict[str, Any]]:
+        plugin = AcceptEventPlugin()
         bus = AgentEventBus(plugins=(plugin,))
         await bus.start()
         await bus.publish(make_event("event-1"))
@@ -191,7 +189,7 @@ def test_drop_oldest_overflow_policy_replaces_queued_event() -> None:
 def test_plugin_failure_is_isolated_from_other_plugins() -> None:
     async def scenario() -> tuple[RecordingPlugin, RecordingPlugin, InMemoryAgentState, dict[str, Any]]:
         failing = RecordingPlugin(name="failing", fail=RuntimeError("boom"))
-        healthy = RecordingPlugin(name="healthy", result=AuditOnly(payload={"ok": True}))
+        healthy = RecordingPlugin(name="healthy", ack=PluginAck.ignored(reason="healthy"))
         state = InMemoryAgentState()
         bus = AgentEventBus(plugins=(failing, healthy), state=state)
         await bus.start()
@@ -232,9 +230,9 @@ def test_plugin_timeout_is_recorded_as_error_and_dispatch_continues() -> None:
     assert metrics["dispatched"] == 1
 
 
-def test_malformed_plugin_result_is_rejected_without_stopping_dispatch() -> None:
+def test_malformed_plugin_ack_is_rejected_without_stopping_dispatch() -> None:
     async def scenario() -> tuple[RecordingPlugin, RecordingPlugin, dict[str, Any]]:
-        malformed = RecordingPlugin(name="malformed", result={"result_type": "no_action"})
+        malformed = RecordingPlugin(name="malformed", ack={"status": "accepted"})
         healthy = RecordingPlugin(name="healthy")
         bus = AgentEventBus(plugins=(malformed, healthy))
         await bus.start()
@@ -250,121 +248,36 @@ def test_malformed_plugin_result_is_rejected_without_stopping_dispatch() -> None
     assert metrics["dispatched"] == 1
 
 
-def test_emit_event_result_republishes_derived_event() -> None:
-    async def scenario() -> tuple[RecordingPlugin, RecordingPlugin, dict[str, Any]]:
-        derived = make_event("event-derived", type="internal.diagnostic", source="plugin")
-        emitter = RecordingPlugin(
-            name="emitter",
-            subscriptions=frozenset({"chat.message"}),
-            result=EmitEvent(derived),
+def test_ack_status_metrics_are_recorded() -> None:
+    async def scenario() -> dict[str, Any]:
+        bus = AgentEventBus(
+            plugins=(
+                RecordingPlugin(name="accepted", ack=PluginAck.accepted(reason="yes")),
+                RecordingPlugin(name="ignored", ack=PluginAck.ignored(reason="no_match")),
+                RecordingPlugin(name="rejected", ack=PluginAck.rejected(reason="unsupported")),
+            )
         )
-        receiver = RecordingPlugin(
-            name="receiver",
-            subscriptions=frozenset({"internal.diagnostic"}),
-            result=ProposedAction(action_name="dst_status"),
-        )
-        bus = AgentEventBus(plugins=(emitter, receiver))
         await bus.start()
         await bus.publish(make_event("event-1"))
         await bus.shutdown()
-        return emitter, receiver, bus.status()["metrics"]
+        return bus.status()["metrics"]
 
-    emitter, receiver, metrics = run(scenario())
+    metrics = run(scenario())
 
-    assert [event.event_id for event, _context in emitter.calls] == ["event-1"]
-    assert [event.event_id for event, _context in receiver.calls] == ["event-derived"]
-    assert metrics["emitted_events"] == 1
-    assert metrics["action_proposals"] == 1
-
-
-def test_proposed_action_goes_through_policy_and_dry_run_without_executor_call() -> None:
-    async def scenario() -> tuple[FakeMCPActionExecutor, InMemoryAgentState, dict[str, Any]]:
-        executor = FakeMCPActionExecutor()
-        state = InMemoryAgentState()
-        plugin = RecordingPlugin(result=ProposedAction(action_name="dst_status", rationale="check status"))
-        bus = AgentEventBus(plugins=(plugin,), state=state, executor=executor)
-        await bus.start()
-        await bus.publish(make_event("event-1"))
-        await bus.shutdown()
-        return executor, state, bus.status()["metrics"]
-
-    executor, state, metrics = run(scenario())
-
-    assert executor.calls == []
-    assert metrics["action_proposals"] == 1
-    assert metrics["executed"] == 1
-    action_audit = [record for record in state.audit_log if record.stage == "plugin_action"]
-    assert action_audit[-1].outcome["status"] == "executed"
-    assert action_audit[-1].outcome["execution"]["dry_run"] is True
+    assert metrics["ack_accepted"] == 1
+    assert metrics["ack_ignored"] == 1
+    assert metrics["ack_rejected"] == 1
+    assert "action_proposals" not in metrics
+    assert "executed" not in metrics
+    assert "emitted_events" not in metrics
 
 
-def test_proposed_action_uses_executor_when_policy_allows_non_dry_run() -> None:
-    async def scenario() -> tuple[FakeMCPActionExecutor, InMemoryAgentState, dict[str, Any]]:
-        executor = FakeMCPActionExecutor()
-        state = InMemoryAgentState()
-        plugin = RecordingPlugin(result=ProposedAction(action_name="dst_status"))
-        policy = AgentPolicy(AgentPolicyConfig(dry_run=False, action_allowlist=frozenset({"dst_status"})))
-        bus = AgentEventBus(plugins=(plugin,), state=state, executor=executor, policy=policy)
-        await bus.start()
-        await bus.publish(make_event("event-1"))
-        await bus.shutdown()
-        return executor, state, bus.status()["metrics"]
-
-    executor, state, metrics = run(scenario())
-
-    assert executor.calls == [("dst_status", {})]
-    assert metrics["executed"] == 1
-    action_audit = [record for record in state.audit_log if record.stage == "plugin_action"]
-    assert action_audit[-1].outcome["execution"]["dry_run"] is False
-
-
-def test_policy_denied_proposed_action_does_not_call_executor() -> None:
-    async def scenario() -> tuple[FakeMCPActionExecutor, InMemoryAgentState, dict[str, Any]]:
-        executor = FakeMCPActionExecutor()
-        state = InMemoryAgentState()
-        plugin = RecordingPlugin(result=ProposedAction(action_name="dst_regenerate_world"))
-        policy = AgentPolicy(AgentPolicyConfig(dry_run=False, action_allowlist=frozenset({"dst_status"})))
-        bus = AgentEventBus(plugins=(plugin,), state=state, executor=executor, policy=policy)
-        await bus.start()
-        await bus.publish(make_event("event-1"))
-        await bus.shutdown()
-        return executor, state, bus.status()["metrics"]
-
-    executor, state, metrics = run(scenario())
-
-    assert executor.calls == []
-    assert metrics["action_proposals"] == 1
-    assert metrics["executed"] == 0
-    action_audit = [record for record in state.audit_log if record.stage == "plugin_action"]
-    assert action_audit[-1].outcome["status"] == "denied"
-    assert action_audit[-1].outcome["policy"]["reason"] == "action_not_allowlisted"
-
-
-def test_no_action_and_audit_only_do_not_call_executor() -> None:
-    async def scenario() -> tuple[FakeMCPActionExecutor, InMemoryAgentState, dict[str, Any]]:
-        executor = FakeMCPActionExecutor()
-        state = InMemoryAgentState()
-        no_action = RecordingPlugin(name="no-action", result=NoAction(reason="not matched"))
-        audit_only = RecordingPlugin(name="audit-only", result=AuditOnly(payload={"summary": "observed"}))
-        bus = AgentEventBus(plugins=(no_action, audit_only), state=state, executor=executor)
-        await bus.start()
-        await bus.publish(make_event("event-1"))
-        await bus.shutdown()
-        return executor, state, bus.status()["metrics"]
-
-    executor, state, metrics = run(scenario())
-
-    assert executor.calls == []
-    assert metrics["action_proposals"] == 0
-    assert metrics["executed"] == 0
-    plugin_audits = [record.outcome for record in state.audit_log if record.stage == "plugin_dispatch"]
-    assert [audit["result"]["result_type"] for audit in plugin_audits] == ["no_action", "audit_only"]
-
-
-def test_audit_only_payload_bounds_raw_line_before_audit_storage() -> None:
+def test_ack_details_payload_bounds_raw_line_before_audit_storage() -> None:
     async def scenario() -> InMemoryAgentState:
         state = InMemoryAgentState()
-        plugin = RecordingPlugin(result=AuditOnly(payload={"line": "x" * 800, "raw_log": "token=abc123"}))
+        plugin = RecordingPlugin(
+            ack=PluginAck.accepted(reason="recorded", details={"line": "x" * 800, "raw_log": "token=abc123"})
+        )
         bus = AgentEventBus(plugins=(plugin,), state=state)
         await bus.start()
         await bus.publish(make_event("event-1"))
@@ -373,15 +286,15 @@ def test_audit_only_payload_bounds_raw_line_before_audit_storage() -> None:
 
     state = run(scenario())
 
-    audit_payload = json.dumps([record.outcome for record in state.audit_log], sort_keys=True)
+    audit_payload = repr([record.outcome for record in state.audit_log])
     assert TRUNCATION_MARKER in audit_payload
     assert "x" * 650 not in audit_payload
     assert "token=abc123" not in audit_payload
 
 
-def test_event_bus_logs_plugin_dispatch_and_action_outcome_without_sensitive_payload(caplog) -> None:
+def test_event_bus_logs_plugin_dispatch_ack_without_sensitive_payload(caplog) -> None:
     async def scenario() -> None:
-        plugin = RecordingPlugin(result=ProposedAction(action_name="dst_status"))
+        plugin = RecordingPlugin(ack=PluginAck.accepted(reason="matched", details={"raw_log": "token=abc123"}))
         bus = AgentEventBus(plugins=(plugin,))
         await bus.start()
         await bus.publish(
@@ -404,14 +317,14 @@ def test_event_bus_logs_plugin_dispatch_and_action_outcome_without_sensitive_pay
     agent_events = [getattr(record, "agent_event", None) for record in caplog.records]
     assert "plugin_dispatch_started" in agent_events
     assert "plugin_dispatch_completed" in agent_events
-    assert "plugin_action_completed" in agent_events
-    action_log = next(record for record in caplog.records if getattr(record, "agent_event", None) == "plugin_action_completed")
-    assert action_log.payload == {
+    completed_log = next(
+        record for record in caplog.records if getattr(record, "agent_event", None) == "plugin_dispatch_completed"
+    )
+    assert completed_log.payload == {
         "plugin_name": "recording",
-        "action_name": "dst_status",
-        "policy_reason": "allowed",
-        "execution_ok": True,
-        "dry_run": True,
+        "ack_status": "accepted",
+        "reason": "matched",
+        "work_id": None,
     }
     assert "token=abc123" not in caplog.text
     assert "/home/agent" not in caplog.text

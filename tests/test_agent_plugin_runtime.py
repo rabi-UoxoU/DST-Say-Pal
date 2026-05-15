@@ -8,7 +8,15 @@ from typing import Any
 
 from dst_say_pal.agent.bus import AgentEventBus, AgentEventBusConfig, EventOverflowPolicy, EventPublishResult
 from dst_say_pal.agent.event_model import AgentEvent
-from dst_say_pal.agent.plugins_runtime import DefaultClock, PluginRuntime, default_run_blocking
+from dst_say_pal.agent.plugins_runtime import (
+    AgentCapabilities,
+    CapabilityCallContext,
+    CapabilityResult,
+    DefaultClock,
+    PluginRuntime,
+    default_run_blocking,
+)
+from dst_say_pal.control_client import ControlClientError
 
 
 def make_event(event_id: str) -> AgentEvent:
@@ -62,6 +70,33 @@ def test_plugin_runtime_accepts_test_doubles_for_public_capabilities() -> None:
         def randint(self, _start: int, _end: int) -> int:
             return 7
 
+    class FakeChatCapabilities:
+        async def reply(
+            self,
+            message: str,
+            *,
+            category: str = "agent",
+            timeout: float = 10.0,
+            context: CapabilityCallContext | None = None,
+        ) -> CapabilityResult:
+            return CapabilityResult(
+                ok=True,
+                capability="fake-chat",
+                operation="reply",
+                elapsed_ms=0.0,
+                response={"message": message, "category": category, "timeout": timeout},
+            )
+
+    class FakeServerCapabilities:
+        async def status(self, *, context: CapabilityCallContext | None = None) -> CapabilityResult:
+            return CapabilityResult(
+                ok=True,
+                capability="fake-server",
+                operation="status",
+                elapsed_ms=0.0,
+                response={"ok": True},
+            )
+
     sleep_calls: list[float] = []
 
     async def fake_publish(event: AgentEvent) -> EventPublishResult:
@@ -81,15 +116,18 @@ def test_plugin_runtime_accepts_test_doubles_for_public_capabilities() -> None:
         control_client_factory=FakeControlClient,
         run_blocking=fake_run_blocking,
         random=FakeRandom(),  # type: ignore[arg-type]
+        capabilities=AgentCapabilities(chat=FakeChatCapabilities(), server=FakeServerCapabilities()),
     )
 
-    async def scenario() -> tuple[EventPublishResult, tuple[str, int]]:
+    async def scenario() -> tuple[EventPublishResult, tuple[str, int], CapabilityResult, CapabilityResult]:
         await runtime.sleep(2.5)
         publish_result = await runtime.publish(make_event("event-1"))
         blocking_result = await runtime.run_blocking(lambda value: value + 1, 40)
-        return publish_result, blocking_result
+        chat_result = await runtime.capabilities.chat.reply("hello")
+        server_result = await runtime.capabilities.server.status()
+        return publish_result, blocking_result, chat_result, server_result
 
-    publish_result, blocking_result = run(scenario())
+    publish_result, blocking_result, chat_result, server_result = run(scenario())
 
     assert runtime.clock.time() == 10.5
     assert sleep_calls == [2.5]
@@ -97,6 +135,8 @@ def test_plugin_runtime_accepts_test_doubles_for_public_capabilities() -> None:
     assert runtime.random.randint(1, 10) == 7
     assert publish_result == EventPublishResult(False, "event-1", "fake_rejection")
     assert blocking_result == ("fake", 41)
+    assert chat_result.capability == "fake-chat"
+    assert server_result.capability == "fake-server"
 
 
 def test_default_clock_exposes_wall_time_and_monotonic_time() -> None:
@@ -130,3 +170,143 @@ def test_plugin_runtime_defaults_are_production_capabilities() -> None:
     assert runtime.control_client_factory().__class__.__name__ == "ControlClient"
     assert runtime.run_blocking is default_run_blocking
     assert isinstance(runtime.random, random.Random)
+    assert runtime.capabilities is not None
+
+
+def test_chat_reply_capability_calls_control_client_and_logs_summary(caplog) -> None:
+    class FakeClock:
+        def __init__(self) -> None:
+            self.value = 100.0
+
+        def time(self) -> float:
+            return self.value
+
+    class FakeControlClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+        def announce(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("announce", args, kwargs))
+            return {"ok": True, "body": {"job_id": "job-1"}}
+
+    client = FakeControlClient()
+
+    async def fake_publish(event: AgentEvent) -> EventPublishResult:
+        return EventPublishResult(True, event.event_id, "queued")
+
+    async def fake_run_blocking(function: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    runtime = PluginRuntime(
+        publish=fake_publish,
+        logger=logging.getLogger("test.runtime.capabilities"),
+        clock=FakeClock(),
+        control_client_factory=lambda: client,  # type: ignore[return-value]
+        run_blocking=fake_run_blocking,
+    )
+    context = CapabilityCallContext(plugin_name="chat-plugin", correlation_id="corr-1", event_id="event-1")
+
+    with caplog.at_level("INFO", logger="test.runtime.capabilities"):
+        result = run(runtime.capabilities.chat.reply("hello token=secret", category="system", timeout=3.0, context=context))
+
+    assert result.ok is True
+    assert result.capability == "chat"
+    assert result.operation == "reply"
+    assert result.response == {"ok": True, "body": {"job_id": "job-1"}}
+    assert client.calls == [("announce", ("hello token=secret",), {"category": "system", "timeout": 3.0})]
+
+    payload = next(record.payload for record in caplog.records if getattr(record, "agent_event", None) == "capability_call_completed")
+    assert payload["plugin"] == "chat-plugin"
+    assert payload["capability"] == "chat"
+    assert payload["operation"] == "reply"
+    assert payload["status"] == "succeeded"
+    assert payload["correlation_id"] == "corr-1"
+    assert payload["event_id"] == "event-1"
+    assert payload["argument_summary"] == {"message_length": 18, "category": "system", "timeout": 3.0}
+    assert "secret" not in str(payload)
+
+
+def test_chat_reply_capability_rejects_blank_message_without_calling_client(caplog) -> None:
+    class FakeControlClient:
+        def announce(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("announce should not be called")
+
+    async def fake_publish(event: AgentEvent) -> EventPublishResult:
+        return EventPublishResult(True, event.event_id, "queued")
+
+    runtime = PluginRuntime(
+        publish=fake_publish,
+        logger=logging.getLogger("test.runtime.blank"),
+        control_client_factory=FakeControlClient,  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level("INFO", logger="test.runtime.blank"):
+        result = run(runtime.capabilities.chat.reply("   ", context=CapabilityCallContext(plugin_name="rules")))
+
+    assert result == CapabilityResult(
+        ok=False,
+        capability="chat",
+        operation="reply",
+        elapsed_ms=result.elapsed_ms,
+        error_type="blank_message",
+    )
+    payload = next(record.payload for record in caplog.records if getattr(record, "agent_event", None) == "capability_call_completed")
+    assert payload["status"] == "rejected"
+    assert payload["error_type"] == "blank_message"
+    assert payload["argument_summary"]["message_length"] == 3
+
+
+def test_capability_returns_failure_result_and_logs_error_type() -> None:
+    class FakeControlClient:
+        def announce(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise ControlClientError(
+                operation="POST /server/announce",
+                category="transport",
+                endpoint="/server/announce",
+                error_type="connection_failed",
+            )
+
+    async def fake_publish(event: AgentEvent) -> EventPublishResult:
+        return EventPublishResult(True, event.event_id, "queued")
+
+    async def fake_run_blocking(function: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    runtime = PluginRuntime(
+        publish=fake_publish,
+        control_client_factory=FakeControlClient,  # type: ignore[arg-type]
+        run_blocking=fake_run_blocking,
+    )
+
+    result = run(runtime.capabilities.chat.reply("hello"))
+
+    assert result.ok is False
+    assert result.error_type == "connection_failed"
+
+
+def test_server_status_capability_calls_control_client() -> None:
+    class FakeControlClient:
+        def status(self) -> dict[str, Any]:
+            return {"ok": True, "body": {"running": True}}
+
+    async def fake_publish(event: AgentEvent) -> EventPublishResult:
+        return EventPublishResult(True, event.event_id, "queued")
+
+    async def fake_run_blocking(function: Any, /, *args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    runtime = PluginRuntime(
+        publish=fake_publish,
+        control_client_factory=FakeControlClient,  # type: ignore[arg-type]
+        run_blocking=fake_run_blocking,
+    )
+
+    result = run(runtime.capabilities.server.status())
+
+    assert result == CapabilityResult(
+        ok=True,
+        capability="server",
+        operation="status",
+        elapsed_ms=result.elapsed_ms,
+        response={"ok": True, "body": {"running": True}},
+    )

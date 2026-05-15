@@ -11,7 +11,8 @@ from dst_say_pal.agent.plugin_regex_rules import (
     ServerLogConditionRule,
     ServerLogConditionRulePlugin,
 )
-from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugins_core import PluginAckStatus, PluginContext
+from dst_say_pal.agent.plugins_runtime import CapabilityResult
 
 
 def run(coro: Any) -> Any:
@@ -20,6 +21,48 @@ def run(coro: Any) -> Any:
 
 def plugin_context() -> PluginContext:
     return PluginContext(correlation_id="corr-test")
+
+
+class FakeChatCapabilities:
+    def __init__(self) -> None:
+        self.replies: list[dict[str, Any]] = []
+
+    async def reply(
+        self,
+        message: str,
+        *,
+        category: str = "agent",
+        timeout: float = 10.0,
+        context: object | None = None,
+    ) -> CapabilityResult:
+        self.replies.append({"message": message, "category": category, "timeout": timeout, "context": context})
+        return CapabilityResult(ok=True, capability="chat", operation="reply", elapsed_ms=1.0)
+
+
+class FakeServerCapabilities:
+    def __init__(self) -> None:
+        self.status_calls = 0
+
+    async def status(self, *, context: object | None = None) -> CapabilityResult:
+        self.status_calls += 1
+        return CapabilityResult(
+            ok=True,
+            capability="server",
+            operation="status",
+            elapsed_ms=1.0,
+            response={"body": {"lifecycle_state": "running"}},
+        )
+
+
+class FakeCapabilities:
+    def __init__(self) -> None:
+        self.chat = FakeChatCapabilities()
+        self.server = FakeServerCapabilities()
+
+
+class FakeRuntime:
+    def __init__(self) -> None:
+        self.capabilities = FakeCapabilities()
 
 
 def chat_event(message: str) -> AgentEvent:
@@ -43,7 +86,8 @@ def server_log_event(category: str = LOBBY_DISCONNECT_CATEGORY) -> AgentEvent:
     )
 
 
-def test_chat_command_rule_plugin_returns_action_proposal_for_match() -> None:
+def test_chat_command_rule_plugin_accepts_status_match_and_calls_capabilities() -> None:
+    runtime = FakeRuntime()
     plugin = ChatCommandRulePlugin(
         [
             ChatCommandRule(
@@ -51,44 +95,56 @@ def test_chat_command_rule_plugin_returns_action_proposal_for_match() -> None:
                 action_name="dst_status",
                 rationale="operator requested status",
             )
-        ]
+        ],
+        runtime=runtime,  # type: ignore[arg-type]
     )
 
-    result = run(plugin.on_message(chat_event("!status please"), plugin_context()))
+    result = run(plugin.accept_event(chat_event("!status please"), plugin_context()))
 
-    assert result == ProposedAction(
-        action_name="dst_status",
-        arguments={},
-        rationale="operator requested status",
-    )
+    assert result.status is PluginAckStatus.ACCEPTED
+    assert result.reason == "chat_command_rule_matched"
+    assert runtime.capabilities.server.status_calls == 1
+    assert runtime.capabilities.chat.replies[0]["message"] == "Server status: running"
 
 
 def test_chat_command_rule_plugin_returns_no_action_for_unmatched_message() -> None:
     plugin = ChatCommandRulePlugin([ChatCommandRule(command="status", action_name="dst_status")])
 
-    result = run(plugin.on_message(chat_event("hello"), plugin_context()))
+    result = run(plugin.accept_event(chat_event("hello"), plugin_context()))
 
-    assert result == NoAction(reason="no_chat_command_rule_matched")
+    assert result.status is PluginAckStatus.IGNORED
+    assert result.reason == "no_chat_command_rule_matched"
 
 
-def test_chat_command_rule_plugin_supports_static_action_arguments() -> None:
+def test_chat_command_rule_plugin_supports_announce_via_capability() -> None:
+    runtime = FakeRuntime()
     plugin = ChatCommandRulePlugin(
         [
             ChatCommandRule(
                 command="announce",
                 action_name="dst_announce",
-                arguments={"message": "Server maintenance soon"},
+                arguments={"message": "Server maintenance soon", "category": "ops", "timeout": 3.5},
             )
-        ]
+        ],
+        runtime=runtime,  # type: ignore[arg-type]
     )
 
-    result = run(plugin.on_message(chat_event("!announce"), plugin_context()))
+    result = run(plugin.accept_event(chat_event("!announce"), plugin_context()))
 
-    assert result == ProposedAction(
-        action_name="dst_announce",
-        arguments={"message": "Server maintenance soon"},
-        rationale="matched chat command !announce",
-    )
+    assert result.status is PluginAckStatus.ACCEPTED
+    assert result.details["chat_reply_ok"] is True
+    assert runtime.capabilities.chat.replies[0]["message"] == "Server maintenance soon"
+    assert runtime.capabilities.chat.replies[0]["category"] == "ops"
+    assert runtime.capabilities.chat.replies[0]["timeout"] == 3.5
+
+
+def test_chat_command_rule_plugin_rejects_unsupported_action() -> None:
+    plugin = ChatCommandRulePlugin([ChatCommandRule(command="start", action_name="dst_start")])
+
+    result = run(plugin.accept_event(chat_event("!start"), plugin_context()))
+
+    assert result.status is PluginAckStatus.REJECTED
+    assert result.reason == "unsupported_chat_command_action"
 
 
 def test_server_log_condition_rule_plugin_returns_audit_only_for_lobby_disconnect() -> None:
@@ -101,11 +157,10 @@ def test_server_log_condition_rule_plugin_returns_audit_only_for_lobby_disconnec
         ]
     )
 
-    result = run(plugin.on_message(server_log_event(), plugin_context()))
+    result = run(plugin.accept_event(server_log_event(), plugin_context()))
 
-    assert isinstance(result, AuditOnly)
-    assert result.severity == "warning"
-    assert result.payload == {
+    assert result.status is PluginAckStatus.ACCEPTED
+    assert result.details == {
         "category": LOBBY_DISCONNECT_CATEGORY,
         "message_excerpt": "lobby connection lost",
         "matched_rule": LOBBY_DISCONNECT_CATEGORY,
@@ -124,13 +179,11 @@ def test_server_log_condition_rule_plugin_can_return_action_proposal() -> None:
         ]
     )
 
-    result = run(plugin.on_message(server_log_event(), plugin_context()))
+    result = run(plugin.accept_event(server_log_event(), plugin_context()))
 
-    assert result == ProposedAction(
-        action_name="dst_announce",
-        arguments={"message": "Lobby connection degraded"},
-        rationale=f"matched server log category {LOBBY_DISCONNECT_CATEGORY}",
-    )
+    assert result.status is PluginAckStatus.REJECTED
+    assert result.reason == "unsupported_server_log_condition_action"
+    assert result.details["action_name"] == "dst_announce"
 
 
 def test_rule_plugins_do_not_hold_executor_or_client_objects() -> None:

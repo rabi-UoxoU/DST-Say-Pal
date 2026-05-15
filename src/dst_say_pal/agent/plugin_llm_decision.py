@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -7,7 +8,7 @@ from dst_say_pal.agent.context import redact_sensitive
 from dst_say_pal.agent.decision import MalformedDecisionError, ModelDecisionProvider
 from dst_say_pal.agent.event_model import AgentEvent
 from dst_say_pal.agent.events import CandidateEvent
-from dst_say_pal.agent.plugins_core import AgentPluginBase, AuditOnly, NoAction, PluginContext, PluginResult, ProposedAction
+from dst_say_pal.agent.plugins_core import AgentPluginBase, PluginAck, PluginContext
 
 
 class LLMDecisionPlugin(AgentPluginBase):
@@ -20,13 +21,15 @@ class LLMDecisionPlugin(AgentPluginBase):
         provider: ModelDecisionProvider,
         subscriptions: Iterable[str] = ("*",),
         allowed_actions: Iterable[str] = (),
+        logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(plugin_type=self.type, name=self.name, subscriptions=frozenset(subscriptions))
         self.provider = provider
         self.subscriptions = frozenset(subscriptions)
         self.allowed_actions = tuple(sorted(set(allowed_actions)))
+        self.logger = logger or logging.getLogger("dst_say_pal.agent.plugins.llm_decision")
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
         try:
             decision = self.provider.decide(
                 candidate_event_from_agent_event(event),
@@ -34,21 +37,62 @@ class LLMDecisionPlugin(AgentPluginBase):
                 allowed_actions=self.allowed_actions,
             )
         except MalformedDecisionError as exc:
-            return AuditOnly(
-                payload={
+            self._log_diagnostic(
+                event,
+                context,
+                {
                     "status": "rejected",
                     "error_type": "malformed_decision",
                     "message": str(exc),
                 },
-                severity="warning",
+            )
+            return PluginAck.rejected(
+                reason="malformed_decision",
+                details={"error_type": "malformed_decision"},
             )
 
         if not decision.has_action:
-            return NoAction(reason=decision.rationale or "model_returned_no_action")
-        return ProposedAction(
-            action_name=decision.action_name or "",
-            arguments=dict(decision.action_arguments),
-            rationale=decision.rationale,
+            reason = decision.rationale or "model_returned_no_action"
+            self._log_diagnostic(event, context, {"status": "ignored", "reason": reason})
+            return PluginAck.ignored(reason=reason)
+
+        action_name = decision.action_name or ""
+        self._log_diagnostic(
+            event,
+            context,
+            {
+                "status": "accepted",
+                "reason": "model_action_diagnostic_only",
+                "action_name": action_name,
+                "argument_keys": sorted(str(key) for key in decision.action_arguments),
+                "rationale": decision.rationale,
+            },
+        )
+        return PluginAck.accepted(
+            reason="model_action_diagnostic_only",
+            details={
+                "action_name": action_name,
+                "argument_keys": sorted(str(key) for key in decision.action_arguments),
+                "rationale": decision.rationale,
+            },
+        )
+
+    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return await self.accept_event(event, context)
+
+    def _log_diagnostic(self, event: AgentEvent, context: PluginContext, payload: Mapping[str, Any]) -> None:
+        safe_payload = redact_sensitive(
+            {
+                "plugin_name": self.name,
+                "event_id": event.event_id,
+                "correlation_id": context.correlation_id,
+                **dict(payload),
+            }
+        )
+        self.logger.info(
+            "llm decision diagnostic status=%s",
+            safe_payload.get("status"),
+            extra={"agent_event": "llm_decision_diagnostic", "payload": safe_payload},
         )
 
 

@@ -67,6 +67,21 @@ def test_agent_host_config_safe_dict_does_not_expose_runtime_state_path() -> Non
     assert "state_path" not in safe_config
 
 
+def test_agent_host_config_safe_dict_does_not_expose_legacy_pipeline_fields() -> None:
+    safe_config = AgentHostConfig().to_safe_dict()
+
+    assert set(safe_config) == {"api_base_url", "message_bus", "plugins"}
+    assert "dry_run" not in safe_config
+    assert "action_allowlist" not in safe_config
+    assert "mutating_actions_disabled" not in safe_config
+
+
+def test_agent_host_config_has_no_policy_config_adapter() -> None:
+    config = AgentHostConfig()
+
+    assert not hasattr(config, "to_policy_config")
+
+
 def test_plugin_config_safe_dict_does_not_expose_configured_name() -> None:
     safe_config = PluginConfig(type="chat_command_rules", settings={"name": "custom"}).to_safe_dict()
 

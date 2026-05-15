@@ -28,6 +28,24 @@ def test_console_scripts_use_only_dst_say_pal_namespaces() -> None:
     assert _all_script_targets_are_importable(scripts)
 
 
+def test_agent_package_does_not_export_legacy_policy_or_executor_api() -> None:
+    agent_package = importlib.import_module("dst_say_pal.agent")
+
+    legacy_exports = {
+        "AgentPolicy",
+        "AgentPolicyConfig",
+        "DEFAULT_ACTION_ALLOWLIST",
+        "MCPActionExecutor",
+        "ControlClientActionExecutor",
+        "FakeMCPActionExecutor",
+        "dry_run_result",
+    }
+
+    assert not legacy_exports & set(agent_package.__all__)
+    for name in legacy_exports:
+        assert not hasattr(agent_package, name)
+
+
 def test_import_package_exists_without_legacy_compat_package() -> None:
     package = importlib.import_module("dst_say_pal")
 

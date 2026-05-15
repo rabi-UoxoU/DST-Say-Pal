@@ -18,8 +18,101 @@ class PluginResultType(StrEnum):
     EMIT_EVENT = "emit_event"
 
 
+class PluginAckStatus(StrEnum):
+    ACCEPTED = "accepted"
+    IGNORED = "ignored"
+    REJECTED = "rejected"
+
+
 class MalformedPluginResultError(ValueError):
     """Raised when a plugin result cannot be safely interpreted."""
+
+
+class MalformedPluginAckError(ValueError):
+    """Raised when a plugin ACK cannot be safely interpreted."""
+
+
+@dataclass(frozen=True, slots=True)
+class PluginAck:
+    status: PluginAckStatus
+    reason: str
+    work_id: str | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def accepted(
+        cls,
+        reason: str,
+        *,
+        work_id: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> PluginAck:
+        return cls(
+            status=PluginAckStatus.ACCEPTED,
+            reason=reason,
+            work_id=work_id,
+            details={} if details is None else details,
+        )
+
+    @classmethod
+    def ignored(
+        cls,
+        reason: str,
+        *,
+        work_id: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> PluginAck:
+        return cls(
+            status=PluginAckStatus.IGNORED,
+            reason=reason,
+            work_id=work_id,
+            details={} if details is None else details,
+        )
+
+    @classmethod
+    def rejected(
+        cls,
+        reason: str,
+        *,
+        work_id: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> PluginAck:
+        return cls(
+            status=PluginAckStatus.REJECTED,
+            reason=reason,
+            work_id=work_id,
+            details={} if details is None else details,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return serialize_plugin_ack(self)
+
+
+def AckAccepted(
+    reason: str,
+    *,
+    work_id: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> PluginAck:
+    return PluginAck.accepted(reason, work_id=work_id, details=details)
+
+
+def AckIgnored(
+    reason: str,
+    *,
+    work_id: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> PluginAck:
+    return PluginAck.ignored(reason, work_id=work_id, details=details)
+
+
+def AckRejected(
+    reason: str,
+    *,
+    work_id: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> PluginAck:
+    return PluginAck.rejected(reason, work_id=work_id, details=details)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +196,7 @@ class AgentPlugin(Protocol):
 
     def status(self) -> PluginStatus: ...
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult: ...
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck: ...
 
 
 class AgentPluginBase:
@@ -134,8 +227,8 @@ class AgentPluginBase:
     def status(self) -> PluginStatus:
         return PluginStatus(state="idle")
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> PluginResult:
-        return NoAction(reason="no_message_handler")
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return PluginAck.ignored(reason="no_event_handler")
 
 
 def plugin_subscribes_to(plugin: AgentPlugin, event_type: str) -> bool:
@@ -183,6 +276,42 @@ def validate_plugin_result(result: object) -> PluginResult:
         return result
 
     raise MalformedPluginResultError(f"unsupported plugin result type: {type(result).__name__}")
+
+
+def validate_plugin_ack(ack: object) -> PluginAck:
+    if not isinstance(ack, PluginAck):
+        raise MalformedPluginAckError(f"unsupported plugin ACK type: {type(ack).__name__}")
+
+    if not isinstance(ack.status, PluginAckStatus):
+        try:
+            status = PluginAckStatus(ack.status)
+        except (TypeError, ValueError) as exc:
+            raise MalformedPluginAckError("PluginAck.status must be accepted, ignored, or rejected") from exc
+    else:
+        status = ack.status
+
+    if not isinstance(ack.reason, str) or not ack.reason.strip():
+        raise MalformedPluginAckError("PluginAck.reason must be a non-empty string")
+
+    if ack.work_id is not None and (not isinstance(ack.work_id, str) or not ack.work_id.strip()):
+        raise MalformedPluginAckError("PluginAck.work_id must be a non-empty string when provided")
+
+    if not isinstance(ack.details, Mapping):
+        raise MalformedPluginAckError("PluginAck.details must be an object")
+
+    if status is not ack.status:
+        return PluginAck(status=status, reason=ack.reason, work_id=ack.work_id, details=ack.details)
+    return ack
+
+
+def serialize_plugin_ack(ack: object) -> dict[str, Any]:
+    validated = validate_plugin_ack(ack)
+    return {
+        "status": validated.status.value,
+        "reason": validated.reason,
+        "work_id": validated.work_id,
+        "details": bound_agent_event_payload(validated.details),
+    }
 
 
 def serialize_plugin_result(result: object) -> dict[str, Any]:

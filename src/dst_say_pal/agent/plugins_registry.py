@@ -41,7 +41,7 @@ def create_chat_command_rules_plugin(config: PluginConfig, runtime: PluginRuntim
     case_sensitive = settings.get("case_sensitive", False)
     if not isinstance(case_sensitive, bool):
         raise ValueError("case_sensitive must be a boolean")
-    return ChatCommandRulePlugin(rules, case_sensitive=case_sensitive)
+    return ChatCommandRulePlugin(rules, runtime=runtime, case_sensitive=case_sensitive)
 
 
 def create_llm_decision_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
@@ -58,6 +58,7 @@ def create_llm_decision_plugin(config: PluginConfig, runtime: PluginRuntime) -> 
         provider=FakeDecisionProvider(),
         subscriptions=tuple(subscriptions),
         allowed_actions=tuple(allowed_actions),
+        logger=runtime.logger.getChild("llm_decision"),
     )
 
 

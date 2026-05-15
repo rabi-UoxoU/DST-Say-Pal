@@ -8,8 +8,9 @@ from pathlib import Path
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.config import AgentHostConfig
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
+from dst_say_pal.agent.events import ChatTriggeredEvent
 from dst_say_pal.agent.host import AgentHost
-from dst_say_pal.agent.plugins_core import NoAction, PluginContext, PluginStatus
+from dst_say_pal.agent.plugins_core import PluginAck, PluginContext, PluginStatus
 from dst_say_pal.agent.runner import LOG_FORMAT, build_long_running_host, configure_logging, main
 from dst_say_pal.agent.state import InMemoryAgentState
 
@@ -48,8 +49,8 @@ class LifecyclePlugin:
     def status(self) -> PluginStatus:
         return PluginStatus(state="running" if self.started and not self.stopped else "idle")
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
-        return NoAction(reason="ok")
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return PluginAck.accepted(reason="ok")
 
 
 class PublishOnStartPlugin:
@@ -73,8 +74,22 @@ class PublishOnStartPlugin:
     def status(self) -> PluginStatus:
         return PluginStatus(state="running" if self.started and not self.stopped else "idle")
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
-        return NoAction(reason="source_plugin")
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return PluginAck.ignored(reason="source_plugin")
+
+
+class PublishCandidateOnStartTrigger:
+    def __init__(self, event: ChatTriggeredEvent) -> None:
+        self.event = event
+        self.started = False
+        self.stopped = False
+
+    async def start(self, emit) -> None:  # noqa: ANN001
+        self.started = True
+        await emit(self.event)
+
+    async def stop(self) -> None:
+        self.stopped = True
 
 
 def test_agent_configure_logging_uses_readable_terminal_format(monkeypatch) -> None:
@@ -133,8 +148,7 @@ def test_agent_host_owns_event_bus_and_plugin_source_lifecycle() -> None:
         source = PublishOnStartPlugin(bus, event)
         bus.plugins = (source,)
         host = AgentHost(
-            config=AgentHostConfig(enable_event_bus=True),
-            decision_provider=object(),  # type: ignore[arg-type]
+            config=AgentHostConfig(),
             state=state,
             event_bus=bus,
             plugins=(source,),
@@ -163,13 +177,7 @@ def test_agent_host_owns_event_bus_and_plugin_source_lifecycle() -> None:
 
 
 def test_runner_builds_event_bus_host_with_default_rule_plugin_without_event_source() -> None:
-    host = build_long_running_host(
-        AgentHostConfig(
-            enable_event_bus=True,
-            enable_chat_trigger=False,
-            enable_periodic_observation=False,
-        )
-    )
+    host = build_long_running_host(AgentHostConfig())
 
     status = host.status()
 
@@ -188,8 +196,7 @@ def test_agent_host_starts_bus_before_plugins_and_stops_plugins_before_bus() -> 
         second = LifecyclePlugin("second", bus, log)
         bus.plugins = (first, second)
         host = AgentHost(
-            config=AgentHostConfig(enable_event_bus=True),
-            decision_provider=object(),  # type: ignore[arg-type]
+            config=AgentHostConfig(),
             state=state,
             event_bus=bus,
             plugins=(first, second),
@@ -221,8 +228,7 @@ def test_agent_host_cleans_up_started_plugins_and_bus_when_plugin_start_fails() 
         failing = LifecyclePlugin("failing", bus, log, fail_start=True)
         bus.plugins = (started, failing)
         host = AgentHost(
-            config=AgentHostConfig(enable_event_bus=True),
-            decision_provider=object(),  # type: ignore[arg-type]
+            config=AgentHostConfig(),
             event_bus=bus,
             plugins=(started, failing),
         )
@@ -259,8 +265,7 @@ def test_agent_host_run_until_cancelled_gracefully_stops_plugins_and_flushes_sta
         source = PublishOnStartPlugin(bus, event)
         bus.plugins = (source,)
         host = AgentHost(
-            config=AgentHostConfig(enable_event_bus=True),
-            decision_provider=object(),  # type: ignore[arg-type]
+            config=AgentHostConfig(),
             state=state,
             event_bus=bus,
             plugins=(source,),
@@ -283,6 +288,45 @@ def test_agent_host_run_until_cancelled_gracefully_stops_plugins_and_flushes_sta
     assert source.stopped is True
     assert started is False
     assert state.flush_count >= 1
+
+
+def test_agent_host_trigger_callback_publishes_candidate_events_to_bus() -> None:
+    async def scenario() -> tuple[PublishCandidateOnStartTrigger, InMemoryAgentState, dict[str, object]]:
+        state = InMemoryAgentState()
+        event = ChatTriggeredEvent.create(
+            player="Wendy",
+            message="hello",
+            chat_event_id="trigger-chat-1",
+            detected_at=1.0,
+        )
+        trigger = PublishCandidateOnStartTrigger(event)
+        plugin = LifecyclePlugin("consumer", AgentEventBus(state=state), [])
+        bus = AgentEventBus(state=state, plugins=(plugin,))
+        plugin.bus = bus
+        host = AgentHost(
+            config=AgentHostConfig(),
+            state=state,
+            event_bus=bus,
+            plugins=(plugin,),
+            triggers=(trigger,),
+        )
+
+        await host.start()
+        for _ in range(20):
+            if state.has_processed("trigger-chat-1"):
+                break
+            await asyncio.sleep(0.01)
+        running = host.status()
+        await host.shutdown()
+        return trigger, state, running
+
+    trigger, state, running = asyncio.run(scenario())
+
+    assert trigger.started is True
+    assert trigger.stopped is True
+    assert state.has_processed("trigger-chat-1")
+    assert running["event_bus"]["metrics"]["processed"] == 1  # type: ignore[index]
+    assert running["event_bus"]["metrics"]["ack_accepted"] == 1  # type: ignore[index]
 
 
 def test_runner_main_handles_keyboard_interrupt_without_traceback(monkeypatch, caplog, tmp_path: Path) -> None:

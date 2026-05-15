@@ -21,7 +21,7 @@ from dst_say_pal.agent.log_events import (
     server_log_record_to_agent_event,
 )
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
-from dst_say_pal.agent.plugins_core import NoAction, PluginContext
+from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
 from dst_say_pal.agent.plugin_server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 
@@ -35,9 +35,9 @@ class RecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
         self.calls.append((event, context))
-        return NoAction(reason="recorded")
+        return PluginAck.accepted(reason="recorded")
 
 
 class PluginServerLogEventSource(ServerLogSourcePlugin):

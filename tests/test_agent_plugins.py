@@ -15,16 +15,20 @@ from dst_say_pal.agent.event_model import (
 )
 from dst_say_pal.agent.plugins_core import (
     AgentPluginBase,
+    MalformedPluginAckError,
     AuditOnly,
     EmitEvent,
     MalformedPluginResultError,
     NoAction,
+    PluginAck,
     PluginContext,
     PluginStatus,
     ProposedAction,
     plugin_subscribes_to,
+    serialize_plugin_ack,
     serialize_plugin_result,
     subscriptions_match,
+    validate_plugin_ack,
     validate_plugin_result,
 )
 
@@ -55,8 +59,8 @@ def test_plugin_context_serializes_without_executor_boundary() -> None:
     assert "client" not in context.to_dict()
 
 
-def test_agent_plugin_base_defaults_to_idle_noop_lifecycle_and_no_message_handler() -> None:
-    async def scenario() -> tuple[AgentPluginBase, PluginStatus, NoAction]:
+def test_agent_plugin_base_defaults_to_idle_noop_lifecycle_and_ignored_ack() -> None:
+    async def scenario() -> tuple[AgentPluginBase, PluginStatus, PluginAck]:
         plugin = AgentPluginBase()
         event = AgentEvent.create(
             source="test",
@@ -70,7 +74,7 @@ def test_agent_plugin_base_defaults_to_idle_noop_lifecycle_and_no_message_handle
 
         await plugin.start()
         status = plugin.status()
-        result = await plugin.on_message(event, context)
+        result = await plugin.accept_event(event, context)
         await plugin.stop()
         return plugin, status, result
 
@@ -81,7 +85,39 @@ def test_agent_plugin_base_defaults_to_idle_noop_lifecycle_and_no_message_handle
     assert plugin.subscriptions == frozenset()
     assert status == PluginStatus(state="idle")
     assert status.to_dict() == {"state": "idle", "details": {}}
-    assert result == NoAction(reason="no_message_handler")
+    assert result == PluginAck.ignored(reason="no_event_handler")
+
+
+def test_plugin_ack_validation_and_serialization() -> None:
+    ack = validate_plugin_ack(
+        PluginAck.accepted(
+            reason="matched",
+            work_id="work-1",
+            details={"summary": "observed", "detail": "x" * 600},
+        )
+    )
+
+    serialized = serialize_plugin_ack(ack)
+
+    assert serialized["status"] == "accepted"
+    assert serialized["reason"] == "matched"
+    assert serialized["work_id"] == "work-1"
+    assert serialized["details"]["summary"] == "observed"
+    assert serialized["details"]["detail"].endswith("...[truncated]")
+
+
+@pytest.mark.parametrize(
+    ("ack", "message"),
+    (
+        ({"status": "accepted"}, "unsupported plugin ACK type"),
+        (PluginAck.accepted(reason=""), "PluginAck.reason"),
+        (PluginAck.accepted(reason="ok", work_id=""), "PluginAck.work_id"),
+        (PluginAck.accepted(reason="ok", details=[]), "PluginAck.details"),
+    ),
+)
+def test_malformed_plugin_acks_are_rejected(ack: object, message: str) -> None:
+    with pytest.raises(MalformedPluginAckError, match=message):
+        validate_plugin_ack(ack)
 
 
 def test_subscriptions_match_exact_source_wildcard_and_global_wildcard() -> None:

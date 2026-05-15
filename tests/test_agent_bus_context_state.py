@@ -6,7 +6,7 @@ from typing import Any
 from dst_say_pal.agent.bus import AgentEventBus
 from dst_say_pal.agent.context import RAW_LOG_REPLACEMENT, SECRET_REPLACEMENT, ContextWindow
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
-from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext
+from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
 from dst_say_pal.agent.state import InMemoryAgentState
 
 
@@ -14,12 +14,13 @@ class AuditPlugin:
     name = "audit"
     subscriptions = frozenset({"*"})
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> AuditOnly:
-        return AuditOnly(
-            payload={
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return PluginAck.accepted(
+            reason="recorded",
+            details={
                 "summary": "recorded",
                 "raw_logs": "token=abc123 /home/agent/dst-say-pal/server_log.txt",
-            }
+            },
         )
 
 
@@ -27,8 +28,8 @@ class NoActionPlugin:
     name = "noop"
     subscriptions = frozenset({"*"})
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
-        return NoAction(reason="noop")
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
+        return PluginAck.ignored(reason="noop")
 
 
 def run(coro: Any) -> Any:
@@ -81,7 +82,7 @@ def test_event_bus_updates_context_window_with_events_and_plugin_outcomes() -> N
     assert built["recent_observations"][0]["payload"]["raw_log"] == RAW_LOG_REPLACEMENT
     assert len(built["recent_audit"]) == 2
     assert built["recent_audit"][0]["plugin_name"] == "noop"
-    assert built["recent_audit"][0]["result_type"] == "no_action"
+    assert built["recent_audit"][0]["ack_status"] == "ignored"
 
 
 def test_event_bus_state_and_context_do_not_leak_plugin_raw_logs() -> None:

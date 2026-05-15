@@ -8,20 +8,15 @@ from enum import StrEnum
 from typing import Any
 
 from dst_say_pal.agent.context import ContextWindow, redact_sensitive
-from dst_say_pal.agent.decision import ModelDecision
-from dst_say_pal.agent.event_model import AgentEvent, candidate_event_from_agent
-from dst_say_pal.agent.events import CandidateEvent
-from dst_say_pal.agent.executor import ControlClientActionExecutor, MCPActionExecutor, dry_run_result
-from dst_say_pal.agent.policy import AgentPolicy
+from dst_say_pal.agent.event_model import AgentEvent
 from dst_say_pal.agent.plugins_core import (
     AgentPlugin,
-    EmitEvent,
-    MalformedPluginResultError,
+    MalformedPluginAckError,
+    PluginAckStatus,
     PluginContext,
-    ProposedAction,
     plugin_subscribes_to,
-    serialize_plugin_result,
-    validate_plugin_result,
+    serialize_plugin_ack,
+    validate_plugin_ack,
 )
 from dst_say_pal.agent.state import InMemoryAgentState
 
@@ -73,10 +68,9 @@ class AgentEventBusMetrics:
     duplicate_dropped: int = 0
     dispatch_errors: int = 0
     plugin_errors: int = 0
-    action_proposals: int = 0
-    executed: int = 0
-    execution_failed: int = 0
-    emitted_events: int = 0
+    ack_accepted: int = 0
+    ack_ignored: int = 0
+    ack_rejected: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -89,10 +83,9 @@ class AgentEventBusMetrics:
             "duplicate_dropped": self.duplicate_dropped,
             "dispatch_errors": self.dispatch_errors,
             "plugin_errors": self.plugin_errors,
-            "action_proposals": self.action_proposals,
-            "executed": self.executed,
-            "execution_failed": self.execution_failed,
-            "emitted_events": self.emitted_events,
+            "ack_accepted": self.ack_accepted,
+            "ack_ignored": self.ack_ignored,
+            "ack_rejected": self.ack_rejected,
         }
 
 
@@ -108,8 +101,6 @@ class AgentEventBus:
         config: AgentEventBusConfig | None = None,
         context_factory: ContextFactory | None = None,
         context_window: ContextWindow | None = None,
-        policy: AgentPolicy | None = None,
-        executor: MCPActionExecutor | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.plugins = tuple(plugins)
@@ -117,8 +108,6 @@ class AgentEventBus:
         self.config = config or AgentEventBusConfig()
         self.context_factory = context_factory or (lambda _event: {})
         self.context_window = context_window
-        self.policy = policy or AgentPolicy()
-        self.executor = executor or ControlClientActionExecutor()
         self.logger = logger or logging.getLogger("dst_say_pal.agent.bus")
         self.metrics = AgentEventBusMetrics()
         self._queue: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=self.config.max_queue_size)
@@ -295,13 +284,13 @@ class AgentEventBus:
             },
         )
         try:
-            raw_result = await asyncio.wait_for(
-                plugin.on_message(event, plugin_context),
+            raw_ack = await asyncio.wait_for(
+                plugin.accept_event(event, plugin_context),
                 timeout=self.config.plugin_timeout_seconds,
             )
-            result = validate_plugin_result(raw_result)
-            serialized = serialize_plugin_result(result)
-        except (asyncio.TimeoutError, MalformedPluginResultError, Exception) as exc:
+            ack = validate_plugin_ack(raw_ack)
+            serialized = serialize_plugin_ack(ack)
+        except (asyncio.TimeoutError, MalformedPluginAckError, Exception) as exc:
             self.metrics.plugin_errors += 1
             self._log_info(
                 "plugin_dispatch_error",
@@ -335,21 +324,7 @@ class AgentEventBus:
             return
 
         self.metrics.dispatched += 1
-        if isinstance(result, ProposedAction):
-            self.metrics.action_proposals += 1
-            self._log_info(
-                "plugin_dispatch_completed",
-                event,
-                {
-                    "plugin_name": plugin_name,
-                    "result_type": serialized.get("result_type"),
-                },
-            )
-            self._handle_proposed_action(plugin_name, event, result, serialized)
-            return
-        if isinstance(result, EmitEvent):
-            self.metrics.emitted_events += 1
-            await self.publish(result.event)
+        self._record_ack_metric(ack.status)
 
         self.state.record_audit(
             correlation_id=event.correlation_id,
@@ -358,7 +333,7 @@ class AgentEventBus:
             outcome=redact_sensitive({
                 "status": "ok",
                 "plugin_name": plugin_name,
-                "result": serialized,
+                "ack": serialized,
             }),
         )
         self._log_info(
@@ -366,93 +341,20 @@ class AgentEventBus:
             event,
             {
                 "plugin_name": plugin_name,
-                "result_type": serialized.get("result_type"),
+                "ack_status": ack.status.value,
+                "reason": ack.reason,
+                "work_id": ack.work_id,
             },
         )
-        self._record_plugin_context(event, plugin_name, {"status": "ok", "result": serialized})
+        self._record_plugin_context(event, plugin_name, {"status": "ok", "ack": serialized})
 
-    def _handle_proposed_action(
-        self,
-        plugin_name: str,
-        event: AgentEvent,
-        result: ProposedAction,
-        serialized: Mapping[str, Any],
-    ) -> None:
-        candidate_event = candidate_event_for_policy(event)
-        decision = ModelDecision(
-            action_name=result.action_name,
-            action_arguments=dict(result.arguments),
-            rationale=result.rationale,
-        )
-        policy_outcome = self.policy.evaluate_decision(candidate_event, decision, self.state)
-        if not policy_outcome.allowed:
-            self._log_info(
-                "plugin_action_denied",
-                event,
-                {
-                    "plugin_name": plugin_name,
-                    "action_name": result.action_name,
-                    "policy_reason": policy_outcome.reason,
-                    "dry_run": policy_outcome.dry_run,
-                },
-            )
-            self.state.record_audit(
-                correlation_id=event.correlation_id,
-                event_id=event.event_id,
-                stage="plugin_action",
-                outcome=redact_sensitive({
-                    "status": "denied",
-                    "plugin_name": plugin_name,
-                    "result": dict(serialized),
-                    "policy": policy_outcome.to_dict(),
-                }),
-            )
-            self._record_plugin_context(event, plugin_name, {"status": "denied", "result": serialized})
-            return
-
-        if policy_outcome.dry_run:
-            execution_result = dry_run_result(result.action_name, result.arguments)
-        else:
-            execution_result = self.executor.execute(result.action_name, result.arguments)
-
-        if execution_result.ok:
-            self.metrics.executed += 1
-            self.policy.mark_action_cooldown(candidate_event, decision, self.state)
-        else:
-            self.metrics.execution_failed += 1
-
-        self._log_info(
-            "plugin_action_completed",
-            event,
-            {
-                "plugin_name": plugin_name,
-                "action_name": result.action_name,
-                "policy_reason": policy_outcome.reason,
-                "execution_ok": execution_result.ok,
-                "dry_run": execution_result.dry_run,
-            },
-        )
-
-        self.state.record_audit(
-            correlation_id=event.correlation_id,
-            event_id=event.event_id,
-            stage="plugin_action",
-            outcome=redact_sensitive({
-                "status": "executed" if execution_result.ok else "execution_failed",
-                "plugin_name": plugin_name,
-                "result": dict(serialized),
-                "policy": policy_outcome.to_dict(),
-                "execution": execution_result.to_dict(),
-            }),
-        )
-        self._record_plugin_context(
-            event,
-            plugin_name,
-            {
-                "status": "executed" if execution_result.ok else "execution_failed",
-                "result": serialized,
-            },
-        )
+    def _record_ack_metric(self, status: PluginAckStatus) -> None:
+        if status == PluginAckStatus.ACCEPTED:
+            self.metrics.ack_accepted += 1
+        elif status == PluginAckStatus.IGNORED:
+            self.metrics.ack_ignored += 1
+        elif status == PluginAckStatus.REJECTED:
+            self.metrics.ack_rejected += 1
 
     def _plugin_context_payload(self, event: AgentEvent) -> Mapping[str, Any]:
         extra = dict(self.context_factory(event))
@@ -472,11 +374,11 @@ class AgentEventBus:
     def _log_info(self, event_name: str, event: AgentEvent, payload: Mapping[str, Any]) -> None:
         redacted_payload = redact_sensitive(payload)
         self.logger.info(
-            "agent event bus %s event_type=%s plugin=%s action=%s",
+            "agent event bus %s event_type=%s plugin=%s ack_status=%s",
             event_name,
             event.type,
             redacted_payload.get("plugin_name"),
-            redacted_payload.get("action_name"),
+            redacted_payload.get("ack_status"),
             extra={
                 "agent_event": event_name,
                 "correlation_id": event.correlation_id,
@@ -484,23 +386,4 @@ class AgentEventBus:
                 "event_type": event.type,
                 "payload": redacted_payload,
             },
-        )
-
-
-def candidate_event_for_policy(event: AgentEvent) -> CandidateEvent:
-    try:
-        return candidate_event_from_agent(event)
-    except ValueError:
-        message = event.payload.get("message")
-        if not isinstance(message, str):
-            message = event.payload.get("message_excerpt")
-        return CandidateEvent(
-            event_id=event.event_id,
-            correlation_id=event.correlation_id,
-            source=event.source,  # type: ignore[arg-type]
-            type=event.type,  # type: ignore[arg-type]
-            detected_at=event.created_at,
-            player=event.player,
-            message=message if isinstance(message, str) else None,
-            observations=(),
         )

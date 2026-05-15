@@ -6,7 +6,7 @@ from typing import Any
 from dst_say_pal.agent.decision import FakeDecisionProvider
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.plugin_llm_decision import LLMDecisionPlugin, build_llm_plugin_context
-from dst_say_pal.agent.plugins_core import AuditOnly, NoAction, PluginContext, ProposedAction
+from dst_say_pal.agent.plugins_core import PluginAckStatus, PluginContext
 
 
 def run(coro: Any) -> Any:
@@ -34,18 +34,19 @@ def plugin_context() -> PluginContext:
     )
 
 
-def test_llm_plugin_converts_model_no_action_to_no_action_result() -> None:
+def test_llm_plugin_converts_model_no_action_to_ignored_ack() -> None:
     provider = FakeDecisionProvider([{"action": None, "rationale": "nothing useful"}])
     plugin = LLMDecisionPlugin(provider=provider, subscriptions=(CHAT_MESSAGE_EVENT,), allowed_actions=("dst_status",))
 
-    result = run(plugin.on_message(chat_event(), plugin_context()))
+    result = run(plugin.accept_event(chat_event(), plugin_context()))
 
-    assert result == NoAction(reason="nothing useful")
+    assert result.status is PluginAckStatus.IGNORED
+    assert result.reason == "nothing useful"
     assert provider.calls[0]["event"]["event_id"] == "chat-1"
     assert provider.calls[0]["allowed_actions"] == ["dst_status"]
 
 
-def test_llm_plugin_converts_model_action_to_proposed_action() -> None:
+def test_llm_plugin_converts_model_action_to_diagnostic_ack() -> None:
     provider = FakeDecisionProvider(
         [
             {
@@ -56,25 +57,23 @@ def test_llm_plugin_converts_model_action_to_proposed_action() -> None:
     )
     plugin = LLMDecisionPlugin(provider=provider, allowed_actions=("dst_announce",))
 
-    result = run(plugin.on_message(chat_event(), plugin_context()))
+    result = run(plugin.accept_event(chat_event(), plugin_context()))
 
-    assert result == ProposedAction(
-        action_name="dst_announce",
-        arguments={"message": "hello"},
-        rationale="respond to player",
-    )
+    assert result.status is PluginAckStatus.ACCEPTED
+    assert result.reason == "model_action_diagnostic_only"
+    assert result.details["action_name"] == "dst_announce"
+    assert result.details["argument_keys"] == ["message"]
 
 
-def test_llm_plugin_converts_malformed_model_response_to_audit_only() -> None:
+def test_llm_plugin_converts_malformed_model_response_to_rejected_ack() -> None:
     provider = FakeDecisionProvider([{"rationale": "missing action"}])
     plugin = LLMDecisionPlugin(provider=provider)
 
-    result = run(plugin.on_message(chat_event(), plugin_context()))
+    result = run(plugin.accept_event(chat_event(), plugin_context()))
 
-    assert isinstance(result, AuditOnly)
-    assert result.severity == "warning"
-    assert result.payload["status"] == "rejected"
-    assert result.payload["error_type"] == "malformed_decision"
+    assert result.status is PluginAckStatus.REJECTED
+    assert result.reason == "malformed_decision"
+    assert result.details["error_type"] == "malformed_decision"
 
 
 def test_llm_plugin_context_is_bounded_and_redacted() -> None:

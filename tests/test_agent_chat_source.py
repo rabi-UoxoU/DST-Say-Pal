@@ -17,10 +17,9 @@ from dst_say_pal.agent.event_model import (
     AgentEvent,
     TRUNCATION_MARKER,
 )
-from dst_say_pal.agent.executor import FakeMCPActionExecutor
 from dst_say_pal.agent.plugin_regex_rules import ChatCommandRule, ChatCommandRulePlugin
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
-from dst_say_pal.agent.plugins_core import NoAction, PluginContext
+from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
 from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 from dst_say_pal.agent.triggers import (
@@ -41,9 +40,9 @@ class RecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
         self.calls.append((event, context))
-        return NoAction(reason="recorded")
+        return PluginAck.accepted(reason="recorded")
 
 
 class SystemRecordingPlugin:
@@ -53,9 +52,9 @@ class SystemRecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
         self.calls.append((event, context))
-        return NoAction(reason="recorded")
+        return PluginAck.accepted(reason="recorded")
 
 
 class SystemWildcardRecordingPlugin:
@@ -65,9 +64,9 @@ class SystemWildcardRecordingPlugin:
     def __init__(self) -> None:
         self.calls: list[tuple[AgentEvent, PluginContext]] = []
 
-    async def on_message(self, event: AgentEvent, context: PluginContext) -> NoAction:
+    async def accept_event(self, event: AgentEvent, context: PluginContext) -> PluginAck:
         self.calls.append((event, context))
-        return NoAction(reason="recorded")
+        return PluginAck.accepted(reason="recorded")
 
 
 class FakeWebSocket:
@@ -377,14 +376,13 @@ def test_chat_event_source_does_not_publish_system_event_as_chat_message() -> No
 
 
 def test_chat_event_source_default_chat_command_rule_plugin_does_not_handle_system_event() -> None:
-    async def scenario() -> tuple[FakeMCPActionExecutor, InMemoryAgentState, dict[str, Any]]:
+    async def scenario() -> tuple[InMemoryAgentState, dict[str, Any]]:
         state = InMemoryAgentState()
-        executor = FakeMCPActionExecutor()
         raw_payload = raw_chat_line("[00:01:30]: [Join Announcement] !status", offset=20, detected_at=2.0)
         expected_event = raw_chat_agent_event_from_websocket_message(raw_payload)
         assert expected_event is not None
         command_plugin = ChatCommandRulePlugin([ChatCommandRule(command="status", action_name="dst_status")])
-        bus = AgentEventBus(plugins=(command_plugin,), state=state, executor=executor)
+        bus = AgentEventBus(plugins=(command_plugin,), state=state)
         websocket = FakeWebSocket([raw_payload])
         source = PluginChatEventSource(
             api_base_url="http://api.example.test:8765",
@@ -403,15 +401,15 @@ def test_chat_event_source_default_chat_command_rule_plugin_does_not_handle_syst
 
         await asyncio.gather(source.start(), stop_after_processed())
         await bus.shutdown()
-        return executor, state, bus.status()["metrics"]
+        return state, bus.status()["metrics"]
 
-    executor, state, metrics = run(scenario())
+    state, metrics = run(scenario())
 
-    assert executor.calls == []
     assert metrics["processed"] == 1
     assert metrics["dispatched"] == 0
-    assert metrics["action_proposals"] == 0
-    assert metrics["executed"] == 0
+    assert metrics["ack_accepted"] == 0
+    assert metrics["ack_ignored"] == 0
+    assert metrics["ack_rejected"] == 0
     assert not any(
         record.stage == "plugin_dispatch"
         and record.outcome.get("plugin_name") == ChatCommandRulePlugin.name

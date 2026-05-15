@@ -137,6 +137,10 @@ class ContextWindow:
         if isinstance(result, Mapping):
             summary["result_type"] = result.get("result_type")
             summary["action_name"] = result.get("action_name")
+        ack = outcome.get("ack")
+        if isinstance(ack, Mapping):
+            summary["ack_status"] = ack.get("status")
+            summary["ack_reason"] = ack.get("reason")
         error_type = outcome.get("error_type")
         if error_type is not None:
             summary["error_type"] = error_type

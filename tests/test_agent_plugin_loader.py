@@ -99,5 +99,5 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
     assert "?" not in plugins[1].status().details["url"]
     assert not isinstance(getattr(plugins[1], "provider", None), ApiServerLogEventProvider)
     assert not hasattr(plugins[2], "wrapped")
-    assert hasattr(plugins[2], "on_message")
+    assert hasattr(plugins[2], "accept_event")
     assert not hasattr(plugins[2], "handle")
