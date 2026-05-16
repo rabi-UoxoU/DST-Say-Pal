@@ -39,14 +39,9 @@ class CountTagRequest(BaseModel):
 
 
 class StopRequest(BaseModel):
-    timeout: float | None = Field(default=None, gt=0)
     grace_timeout: float | None = Field(default=None, gt=0)
     kill_timeout: float = Field(default=30.0, gt=0)
     save: bool = True
-
-    @property
-    def effective_grace_timeout(self) -> float:
-        return self.grace_timeout if self.grace_timeout is not None else (self.timeout or 300.0)
 
 
 class ServerVersionResponse(BaseModel):

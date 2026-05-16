@@ -22,7 +22,7 @@ from dst_say_pal.agent.log_events import (
 )
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
-from dst_say_pal.agent.plugin_server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
+from dst_say_pal.agent.plugin_server_log_source import ServerLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
 
 SERVER_LOG_PATH = "/tmp/server.log"
@@ -327,72 +327,3 @@ def test_server_log_source_publishes_raw_websocket_payload_as_server_log_agent_e
     assert "raw_logs" not in event.payload
     assert state.get_cursor("server-log") == "server_log_20_hash-20"
     assert metrics["processed"] == 1
-
-
-def test_api_server_log_provider_starts_at_latest_offset() -> None:
-    class FakeControlClient:
-        def __init__(self) -> None:
-            self.requests: list[str] = []
-
-        def request_success(self, method: str, endpoint: str) -> dict[str, Any]:
-            self.requests.append(endpoint)
-            assert method == "GET"
-            if endpoint == "/server/logs/server?offset=0&limit=1":
-                return {
-                    "body": {
-                        "source": "server_log",
-                        "path": "/tmp/server.log",
-                        "next_offset": 4,
-                        "lines": [{"line": "old", "offset": 0, "line_hash": "old-hash"}],
-                    }
-                }
-            if endpoint == "/server/logs/server?offset=4&limit=1" and len(self.requests) == 2:
-                return {
-                    "body": {
-                        "source": "server_log",
-                        "path": "/tmp/server.log",
-                        "next_offset": 4,
-                        "lines": [],
-                    }
-                }
-            if endpoint == "/server/logs/server?offset=4&limit=1":
-                return {
-                    "body": {
-                        "source": "server_log",
-                        "path": "/tmp/server.log",
-                        "next_offset": 8,
-                        "lines": [{"line": "new", "offset": 4, "line_hash": "new-hash"}],
-                    }
-                }
-            raise AssertionError(f"unexpected endpoint: {endpoint}")
-
-    async def publish(event: AgentEvent):
-        raise AssertionError(f"unexpected publish: {event.event_id}")
-
-    async def scenario() -> tuple[
-        list[ServerLogRecord],
-        list[ServerLogRecord],
-        ApiServerLogEventProvider,
-        FakeControlClient,
-    ]:
-        client = FakeControlClient()
-        runtime = PluginRuntime(
-            publish=publish,
-            control_client_factory=lambda: client,
-        )
-        provider = ApiServerLogEventProvider(runtime=runtime, limit=1)
-        initial_records = [record async for record in provider.events()]
-        next_records = [record async for record in provider.events()]
-        return initial_records, next_records, provider, client
-
-    initial_records, next_records, provider, client = run(scenario())
-
-    assert initial_records == []
-    assert [record.message for record in next_records] == ["new"]
-    assert provider.status()["initialized"] is True
-    assert provider.status()["next_offset"] == 8
-    assert client.requests == [
-        "/server/logs/server?offset=0&limit=1",
-        "/server/logs/server?offset=4&limit=1",
-        "/server/logs/server?offset=4&limit=1",
-    ]

@@ -18,23 +18,27 @@
     {
       "type": "chat_command_rules",
       "enabled": true,
-      "rules": [
-        {
-          "command": "status",
-          "action_name": "dst_status"
-        }
-      ]
+      "settings": {
+        "rules": [
+          {
+            "command": "status",
+            "action_name": "dst_status"
+          }
+        ]
+      }
     },
     {
       "type": "server_update_check",
       "enabled": true,
-      "online_version_url": "https://api.steamcmd.net/v1/info/343050",
-      "check_interval_seconds": 3600,
-      "update_policy": "when_stopped",
-      "announce_interval_seconds": 300,
-      "lock_retry": {
-        "fallback_base_seconds": 60,
-        "jitter_seconds": 15
+      "settings": {
+        "online_version_url": "https://api.steamcmd.net/v1/info/343050",
+        "check_interval_seconds": 3600,
+        "update_policy": "when_stopped",
+        "announce_interval_seconds": 300,
+        "lock_retry": {
+          "fallback_base_seconds": 60,
+          "jitter_seconds": 15
+        }
       }
     }
   ]

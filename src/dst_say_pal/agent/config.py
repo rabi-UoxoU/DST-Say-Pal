@@ -39,11 +39,6 @@ _REJECTED_TOP_LEVEL_CONFIG_KEYS = frozenset(
         "action_frequency_window_seconds",
         "enable_chat_trigger",
         "disable_chat_trigger",
-        "enable_periodic_observation",
-        "disable_periodic_observation",
-        "observation_interval_seconds",
-        "sustained_unhealthy_seconds",
-        "cooldown_seconds",
         "enable_event_bus",
         "disable_event_bus",
         "enable_chat_source",
@@ -249,16 +244,17 @@ def _parse_plugin_configs(
 
 
 def _parse_plugin_settings(raw_plugin: Mapping[str, object], label: str) -> dict[str, object]:
-    settings: dict[str, object] = {}
+    unknown_keys = set(raw_plugin) - _PLUGIN_CONFIG_RESERVED_KEYS
+    if unknown_keys:
+        key = sorted(str(key) for key in unknown_keys)[0]
+        raise ValueError(f"{label} has unknown plugin configuration field {key!r}")
+
     nested_settings = raw_plugin.get("settings")
-    if nested_settings is not None:
-        if not isinstance(nested_settings, Mapping):
-            raise ValueError(f"{label} settings must be an object")
-        settings.update(dict(nested_settings))
-    for key, value in raw_plugin.items():
-        if key not in _PLUGIN_CONFIG_RESERVED_KEYS:
-            settings[str(key)] = value
-    return settings
+    if nested_settings is None:
+        return {}
+    if not isinstance(nested_settings, Mapping):
+        raise ValueError(f"{label} settings must be an object")
+    return dict(nested_settings)
 
 
 def _plugin_item_label(index: int, raw_plugin: object) -> str:

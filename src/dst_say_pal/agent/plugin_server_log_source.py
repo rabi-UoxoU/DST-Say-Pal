@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import urllib.parse
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -50,7 +49,6 @@ class ServerLogSourcePlugin(AgentPluginBase):
         initial_backoff_seconds: float | None = None,
         max_backoff_seconds: float | None = None,
         poll_interval_seconds: float = 1.0,
-        limit: int = 100,
         max_excerpt_length: int = DEFAULT_MAX_LOG_EXCERPT_LENGTH,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -64,8 +62,6 @@ class ServerLogSourcePlugin(AgentPluginBase):
             raise ValueError("initial_backoff_seconds must be greater than zero")
         if max_backoff_seconds < initial_backoff_seconds:
             raise ValueError("max_backoff_seconds must be greater than or equal to initial_backoff_seconds")
-        if limit < 1:
-            raise ValueError("limit must be greater than zero")
         if max_excerpt_length < 0:
             raise ValueError("max_excerpt_length must be zero or greater")
         super().__init__(plugin_type=self.type, name=self.name)
@@ -301,86 +297,3 @@ def _decode_server_log_payload(raw_message: str | bytes | Mapping[str, Any]) -> 
     if not isinstance(decoded, Mapping):
         raise ValueError("server log websocket payload must be an object")
     return dict(decoded)
-
-
-class ApiServerLogEventProvider:
-    def __init__(self, *, runtime: PluginRuntime, limit: int = 100) -> None:
-        self.runtime = runtime
-        self.limit = limit
-        self.next_offset = 0
-        self.last_path: str | None = None
-        self._initialized = False
-
-    async def events(self) -> AsyncIterator[ServerLogRecord]:
-        client = self.runtime.control_client_factory()
-        if not self._initialized:
-            await self._advance_to_latest(client)
-            self._initialized = True
-            return
-
-        body = await self._read_log_page(client, limit=self.limit)
-        for record in self._records_from_body(body):
-            yield record
-
-    async def _advance_to_latest(self, client: Any) -> None:
-        while True:
-            previous_offset = self.next_offset
-            body = await self._read_log_page(client, limit=self.limit)
-            lines = body.get("lines")
-            if not isinstance(lines, list):
-                raise ValueError("server log API response lines must be an array")
-            if not lines or self.next_offset == previous_offset:
-                return
-
-    async def _read_log_page(self, client: Any, *, limit: int) -> Mapping[str, Any]:
-        endpoint = "/server/logs/server?" + urllib.parse.urlencode({"offset": self.next_offset, "limit": limit})
-        response = await self.runtime.run_blocking(client.request_success, "GET", endpoint)
-        body = response.get("body")
-        if not isinstance(body, Mapping):
-            raise ValueError("server log API response body must be an object")
-        source = body.get("source")
-        if source != "server_log":
-            raise ValueError("server log API response source must be server_log")
-        path = body.get("path")
-        self.last_path = path if isinstance(path, str) else None
-        raw_next_offset = body.get("next_offset")
-        if isinstance(raw_next_offset, int) and raw_next_offset >= 0:
-            self.next_offset = raw_next_offset
-        return body
-
-    def _records_from_body(self, body: Mapping[str, Any]) -> list[ServerLogRecord]:
-        lines = body.get("lines")
-        if not isinstance(lines, list):
-            raise ValueError("server log API response lines must be an array")
-        records: list[ServerLogRecord] = []
-        for raw_line in lines:
-            if not isinstance(raw_line, Mapping):
-                continue
-            line = raw_line.get("line")
-            offset = raw_line.get("offset")
-            if not isinstance(line, str) or not isinstance(offset, int):
-                continue
-            event_id = raw_line.get("event_id")
-            line_hash = raw_line.get("line_hash")
-            stable_id = event_id if isinstance(event_id, str) and event_id else None
-            if stable_id is None and isinstance(line_hash, str) and line_hash:
-                stable_id = f"server_log_{offset}_{line_hash}"
-            records.append(
-                ServerLogRecord(
-                    message=line,
-                    observed_at=float(raw_line["detected_at"])
-                    if isinstance(raw_line.get("detected_at"), int | float)
-                    else None,
-                    event_id=stable_id,
-                    offset=offset,
-                    source_name="server-log",
-                )
-            )
-        return records
-
-    def status(self) -> dict[str, Any]:
-        return {
-            "initialized": self._initialized,
-            "next_offset": self.next_offset,
-            "path": self.last_path,
-        }

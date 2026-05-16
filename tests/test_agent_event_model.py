@@ -4,7 +4,6 @@ import pytest
 
 from dst_say_pal.agent.event_model import (
     CHAT_MESSAGE_EVENT,
-    OBSERVATION_CONDITION_EVENT,
     TRUNCATION_MARKER,
     AgentEvent,
     agent_event_from_candidate,
@@ -12,7 +11,7 @@ from dst_say_pal.agent.event_model import (
     candidate_event_from_agent,
     stable_agent_event_id,
 )
-from dst_say_pal.agent.events import ChatTriggeredEvent, PeriodicObservationEvent
+from dst_say_pal.agent.events import ChatTriggeredEvent
 
 
 def test_agent_event_id_is_stable_from_source_cursor_and_payload() -> None:
@@ -104,23 +103,6 @@ def test_agent_event_round_trips_chat_candidate_event() -> None:
     assert restored == candidate
 
 
-def test_agent_event_round_trips_observation_candidate_event() -> None:
-    candidate = PeriodicObservationEvent.create(
-        player="Wilson",
-        observations=({"metric": "server.running", "value": False},),
-        observation_id="observation_123",
-        detected_at=20.0,
-    )
-
-    event = agent_event_from_candidate(candidate)
-    restored = candidate_event_from_agent(event)
-
-    assert event.event_id == "observation_123"
-    assert event.type == OBSERVATION_CONDITION_EVENT
-    assert event.payload == {"observations": [{"metric": "server.running", "value": False}]}
-    assert restored == candidate
-
-
 def test_candidate_conversion_rejects_chat_event_without_message() -> None:
     event = AgentEvent.create(
         source="chat-triggered",
@@ -130,4 +112,16 @@ def test_candidate_conversion_rejects_chat_event_without_message() -> None:
     )
 
     with pytest.raises(ValueError, match="non-empty message"):
+        candidate_event_from_agent(event)
+
+
+def test_candidate_conversion_rejects_non_chat_agent_events() -> None:
+    event = AgentEvent.create(
+        source="server-log",
+        type="server_log.condition",
+        event_id="server-condition-1",
+        payload={"category": "server.warning"},
+    )
+
+    with pytest.raises(ValueError, match="unsupported AgentEvent type"):
         candidate_event_from_agent(event)

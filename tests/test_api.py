@@ -803,7 +803,19 @@ def test_start_is_queued_when_runtime_is_busy(tmp_path: Path, fake_runtime) -> N
     assert runtime.jobs[body["job_id"]]["params"] == {}
 
 
-def test_stop_executes_immediately_when_ready_and_accepts_timeout_alias(tmp_path: Path, fake_runtime) -> None:
+def test_stop_executes_immediately_when_ready_with_grace_timeout(tmp_path: Path, fake_runtime) -> None:
+    app = make_app(tmp_path)
+    runtime = FakeRuntime.instances[-1]
+
+    with TestClient(app) as client:
+        response = client.post("/server/stop", json={"grace_timeout": 9, "kill_timeout": 2})
+
+    assert response.status_code == 200
+    assert response.json()["lifecycle_state"] == "stopped"
+    assert runtime.stop_calls == [{"grace_timeout": 9, "kill_timeout": 2, "save": True}]
+
+
+def test_stop_timeout_field_is_not_grace_timeout_alias(tmp_path: Path, fake_runtime) -> None:
     app = make_app(tmp_path)
     runtime = FakeRuntime.instances[-1]
 
@@ -811,8 +823,16 @@ def test_stop_executes_immediately_when_ready_and_accepts_timeout_alias(tmp_path
         response = client.post("/server/stop", json={"timeout": 9, "kill_timeout": 2})
 
     assert response.status_code == 200
-    assert response.json()["lifecycle_state"] == "stopped"
-    assert runtime.stop_calls == [{"grace_timeout": 9, "kill_timeout": 2, "save": True}]
+    assert runtime.stop_calls == [{"grace_timeout": 300.0, "kill_timeout": 2, "save": True}]
+
+
+def test_stop_schema_exposes_grace_timeout_without_timeout_alias(tmp_path: Path, fake_runtime) -> None:
+    app = make_app(tmp_path)
+
+    stop_schema = app.openapi()["components"]["schemas"]["StopRequest"]["properties"]
+
+    assert "grace_timeout" in stop_schema
+    assert "timeout" not in stop_schema
 
 
 def test_stop_is_queued_when_runtime_is_not_ready(tmp_path: Path, fake_runtime) -> None:

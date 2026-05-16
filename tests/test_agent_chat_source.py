@@ -22,13 +22,7 @@ from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import PluginAck, PluginContext
 from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
 from dst_say_pal.agent.state import InMemoryAgentState
-from dst_say_pal.agent.triggers import (
-    chat_agent_event_from_websocket_message,
-    chat_event_from_raw_log_message,
-    chat_event_from_raw_log_payload,
-    chat_event_from_websocket_message,
-    raw_chat_agent_event_from_websocket_message,
-)
+from dst_say_pal.agent.triggers import raw_chat_agent_event_from_websocket_message
 
 CHAT_LOG_PATH = "/tmp/server_chat_log.txt"
 
@@ -170,10 +164,11 @@ def raw_chat_line(
 
 
 def test_raw_chat_log_payload_converts_to_agent_event() -> None:
-    event = chat_agent_event_from_websocket_message(
+    event = raw_chat_agent_event_from_websocket_message(
         raw_chat_line("[00:00:01]: [Say] (KU_abc) Wendy: help please", offset=10, detected_at=123.5)
     )
 
+    assert event is not None
     assert event.event_id.startswith("chat_")
     assert event.correlation_id == f"corr-{event.event_id}"
     assert event.type == CHAT_MESSAGE_EVENT
@@ -251,17 +246,6 @@ def test_raw_chat_agent_event_helper_ignores_non_server_chat_log_source() -> Non
 def test_raw_chat_agent_event_helper_preserves_missing_field_value_error() -> None:
     with pytest.raises(ValueError, match="raw chat log payload must include line, path, and offset"):
         raw_chat_agent_event_from_websocket_message({"source": "server_chat_log", "line": "missing cursor"})
-
-
-def test_existing_chat_helpers_remain_player_chat_only_for_system_events() -> None:
-    payload = raw_chat_line("[00:01:30]: [Join Announcement] 東風谷夜喵", offset=20)
-
-    assert chat_event_from_raw_log_payload(payload) is None
-    assert chat_event_from_raw_log_message(payload) is None
-    with pytest.raises(ValueError, match="raw log line is not a chat message"):
-        chat_event_from_websocket_message(payload)
-    with pytest.raises(ValueError, match="raw log line is not a chat message"):
-        chat_agent_event_from_websocket_message(payload)
 
 
 def test_chat_event_source_publishes_chat_agent_event_to_bus() -> None:

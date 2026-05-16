@@ -7,7 +7,7 @@ import json
 import time
 from typing import Any
 
-from dst_say_pal.agent.events import CandidateEvent, ChatTriggeredEvent, PeriodicObservationEvent
+from dst_say_pal.agent.events import CandidateEvent, ChatTriggeredEvent
 
 
 CHAT_MESSAGE_EVENT = "chat.message"
@@ -19,7 +19,6 @@ SYSTEM_CHAT_SKIN_EVENT = "chat.system.skin"
 SYSTEM_CHAT_UNCATEGORIZED_EVENT = "chat.system.uncategorized"
 SERVER_LOG_MESSAGE_EVENT = "server_log.message"
 SERVER_LOG_CONDITION_EVENT = "server_log.condition"
-OBSERVATION_CONDITION_EVENT = "observation.condition"
 PLUGIN_EMITTED_EVENT = "plugin.emitted"
 INTERNAL_DIAGNOSTIC_EVENT = "internal.diagnostic"
 
@@ -164,18 +163,6 @@ def agent_event_from_candidate(event: CandidateEvent) -> AgentEvent:
             cursor={"event_id": event.event_id},
             payload={"message": event.message},
         )
-    if event.source == "periodic-observation":
-        return AgentEvent.create(
-            event_id=event.event_id,
-            correlation_id=event.correlation_id,
-            source=event.source,
-            type=OBSERVATION_CONDITION_EVENT,
-            created_at=event.detected_at,
-            subject=event.player,
-            player=event.player,
-            cursor={"event_id": event.event_id},
-            payload={"observations": [dict(observation) for observation in event.observations]},
-        )
     raise ValueError(f"unsupported candidate event source: {event.source}")
 
 
@@ -190,19 +177,6 @@ def candidate_event_from_agent(event: AgentEvent) -> CandidateEvent:
             detected_at=event.created_at,
             player=event.player,
             message=message,
-        )
-    if event.type == OBSERVATION_CONDITION_EVENT:
-        observations = event.payload.get("observations", ())
-        if not isinstance(observations, Sequence) or isinstance(observations, str | bytes):
-            raise ValueError("observation AgentEvent payload observations must be a sequence")
-        if not all(isinstance(observation, Mapping) for observation in observations):
-            raise ValueError("observation AgentEvent payload observations must contain objects")
-        return PeriodicObservationEvent(
-            event_id=event.event_id,
-            correlation_id=event.correlation_id,
-            detected_at=event.created_at,
-            player=event.player,
-            observations=tuple(dict(observation) for observation in observations),
         )
     raise ValueError(f"unsupported AgentEvent type for CandidateEvent conversion: {event.type}")
 

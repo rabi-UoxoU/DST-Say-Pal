@@ -457,7 +457,7 @@ def create_app(
     def stop_dst(response: Response, request: StopRequest | None = None) -> dict[str, Any]:
         body = request or StopRequest()
         params = {
-            "grace_timeout": body.effective_grace_timeout,
+            "grace_timeout": body.grace_timeout if body.grace_timeout is not None else 300.0,
             "kill_timeout": body.kill_timeout,
             "save": body.save,
         }

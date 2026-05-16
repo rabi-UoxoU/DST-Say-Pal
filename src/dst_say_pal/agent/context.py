@@ -77,19 +77,6 @@ class ContextWindow:
             )
             return
 
-        if event.source == "periodic-observation":
-            self._append_bounded(
-                self._observations,
-                {
-                    "event_id": event.event_id,
-                    "correlation_id": event.correlation_id,
-                    "detected_at": event.detected_at,
-                    "player": event.player,
-                    "observations": [dict(observation) for observation in event.observations],
-                },
-                self.max_observations,
-            )
-
     def record_agent_event(self, event: AgentEvent) -> None:
         if event.type == CHAT_MESSAGE_EVENT:
             self._append_bounded(

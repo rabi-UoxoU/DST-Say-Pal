@@ -46,6 +46,15 @@ def test_agent_package_does_not_export_legacy_policy_or_executor_api() -> None:
         assert not hasattr(agent_package, name)
 
 
+def test_readme_references_existing_api_example_name() -> None:
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert (PROJECT_ROOT / "api_config.json.example").exists()
+    assert "api_config.json.example" in readme
+    assert "dst_say_pal_api.json.example" not in readme
+    assert "dst_say_pal_api.json" not in readme
+
+
 def test_import_package_exists_without_legacy_compat_package() -> None:
     package = importlib.import_module("dst_say_pal")
 

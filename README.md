@@ -16,14 +16,14 @@ Python import package 是 `dst_say_pal`；Python distribution 和 CLI 命令名�
 uv sync --dev
 ```
 
-如果在其他环境中只做运行时安装，按普通 Python 包安装即可，并提供与 `dst_say_pal_api.json.example` 匹配的配置文件。
+如果在其他环境中只做运行时安装，按普通 Python 包安装即可，并提供与 `api_config.json.example` 匹配的配置文件。
 
 ## 配置
 
-API 默认从项目根目录的 `dst_api_config.json` 加载 JSON 配置。仓库提供 `dst_say_pal_api.json.example` 作为示例；也可以显式传入任意配置文件：
+API 默认从项目根目录的 `dst_api_config.json` 加载 JSON 配置。仓库提供 `api_config.json.example` 作为示例；也可以显式传入任意配置文件：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_say_pal_api.json
+uv run dst-say-pal-api serve --config api_config.json
 ```
 
 示例：
@@ -83,14 +83,14 @@ DST_SAY_PAL_MCP_TIMEOUT=420
 启动 API server：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_say_pal_api.json
+uv run dst-say-pal-api serve --config api_config.json
 ```
 
 API 命令参数可以覆盖配置文件中的值：
 
 ```bash
 uv run dst-say-pal-api serve \
-  --config dst_say_pal_api.json \
+  --config api_config.json \
   --host 127.0.0.1 \
   --port 8765 \
   --cluster Cluster_1 \
@@ -108,7 +108,7 @@ uv run dst-say-pal-api serve \
 如果只启动 API 控制面而不立即启动 DST Server：
 
 ```bash
-uv run dst-say-pal-api serve --config dst_say_pal_api.json --no-auto-start-server
+uv run dst-say-pal-api serve --config api_config.json --no-auto-start-server
 ```
 
 使用手动 HTTP client：
@@ -167,7 +167,9 @@ Agent 运行状态只保存在当前进程内，不再读取或写入运行状�
     {
       "type": "server_update_check",
       "enabled": true,
-      "update_policy": "when_stopped"
+      "settings": {
+        "update_policy": "when_stopped"
+      }
     }
   ]
 }
@@ -188,7 +190,6 @@ Event Bus 聊天源会把玩家 `[Say]` 行解析为 `chat.message`，把已知�
 - `server_chat_log_source`：从受控 API chat log stream 发布 chat events。
 - `server_log_source`：从受控 API server log stream 发布 server log events。
 - `chat_command_rules`：确定性匹配事件，例如 `!status` 聊天命令；支持的内置动作通过 runtime capabilities 执行。
-- `llm_decision`：通过配置的 decision provider 生成诊断 ACK 和结构化日志，不再通过 Bus 触发动作执行。
 - `server_update_check`：检测 DST Dedicated Server public build id，并按策略通知或更新。
 
 `server_update_check` 的 `update_policy` 支持：
@@ -208,7 +209,7 @@ Agent Host 主要配置字段和本地开发默认值：
 - `message_bus.drain_on_shutdown`：关闭时是否 drain pending events，默认 `true`。
 - `plugins[*].type`：内置插件类型。
 - `plugins[*].enabled`：是否启用该插件，省略时默认 `true`。
-- 插件专用字段保留在对应 `plugins` 数组项内，不放在 JSON 顶层，也不通过 CLI flags 配置。
+- `plugins[*].settings`：插件专用配置对象；插件项除 `type`、`enabled`、`settings` 外不支持其他顶层字段。
 
 ## API Surface
 

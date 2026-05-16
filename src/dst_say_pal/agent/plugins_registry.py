@@ -4,8 +4,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from dst_say_pal.agent.config import PluginConfig
-from dst_say_pal.agent.decision import FakeDecisionProvider
-from dst_say_pal.agent.plugin_llm_decision import LLMDecisionPlugin
 from dst_say_pal.agent.plugin_regex_rules import ChatCommandRule, ChatCommandRulePlugin
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import AgentPlugin, AgentPluginBase, PluginStatus
@@ -44,24 +42,6 @@ def create_chat_command_rules_plugin(config: PluginConfig, runtime: PluginRuntim
     return ChatCommandRulePlugin(rules, runtime=runtime, case_sensitive=case_sensitive)
 
 
-def create_llm_decision_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
-    settings = config.settings
-    subscriptions = settings.get("subscriptions", ("*",))
-    if not isinstance(subscriptions, (list, tuple)) or not all(isinstance(item, str) for item in subscriptions):
-        raise ValueError("subscriptions must be an array of strings")
-    allowed_actions = settings.get("allowed_actions", ())
-    if not isinstance(allowed_actions, (list, tuple, set, frozenset)) or not all(
-        isinstance(item, str) for item in allowed_actions
-    ):
-        raise ValueError("allowed_actions must be an array of strings")
-    return LLMDecisionPlugin(
-        provider=FakeDecisionProvider(),
-        subscriptions=tuple(subscriptions),
-        allowed_actions=tuple(allowed_actions),
-        logger=runtime.logger.getChild("llm_decision"),
-    )
-
-
 def create_server_chat_log_source_plugin(config: PluginConfig, runtime: PluginRuntime) -> AgentPlugin:
     settings = config.settings
     api_base_url = settings.get("api_base_url")
@@ -91,7 +71,6 @@ def create_server_log_source_plugin(config: PluginConfig, runtime: PluginRuntime
             settings.get("poll_interval_seconds", 1.0),
             "poll_interval_seconds",
         ),
-        limit=_positive_int(settings.get("limit", 100), "limit"),
         max_excerpt_length=_non_negative_int(
             settings.get("max_excerpt_length", 500),
             "max_excerpt_length",
@@ -156,14 +135,6 @@ def _positive_float(value: object, field_name: str) -> float:
     return parsed
 
 
-def _positive_int(value: object, field_name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"{field_name} must be an integer")
-    if value < 1:
-        raise ValueError(f"{field_name} must be greater than zero")
-    return value
-
-
 def _non_negative_int(value: object, field_name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(f"{field_name} must be an integer")
@@ -176,7 +147,6 @@ BUILTIN_PLUGIN_REGISTRY: dict[str, PluginFactory] = {
     "server_chat_log_source": create_server_chat_log_source_plugin,
     "server_log_source": create_server_log_source_plugin,
     "chat_command_rules": create_chat_command_rules_plugin,
-    "llm_decision": create_llm_decision_plugin,
     "server_update_check": create_server_update_check_plugin,
 }
 

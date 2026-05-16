@@ -9,7 +9,7 @@ from dst_say_pal.agent.plugins_registry import BUILTIN_PLUGIN_TYPES
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import AgentPluginBase
 from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
-from dst_say_pal.agent.plugin_server_log_source import ApiServerLogEventProvider, ServerLogSourcePlugin
+from dst_say_pal.agent.plugin_server_log_source import ServerLogSourcePlugin
 
 
 async def noop_publish(event) -> EventPublishResult:
@@ -25,9 +25,9 @@ def test_builtin_registry_exposes_static_plugin_types() -> None:
         "server_chat_log_source",
         "server_log_source",
         "chat_command_rules",
-        "llm_decision",
         "server_update_check",
-    } <= BUILTIN_PLUGIN_TYPES
+    } == BUILTIN_PLUGIN_TYPES
+    assert "llm_decision" not in BUILTIN_PLUGIN_TYPES
 
 
 def test_loader_preserves_order_and_skips_disabled_without_constructing() -> None:
@@ -55,6 +55,11 @@ def test_loader_preserves_order_and_skips_disabled_without_constructing() -> Non
 def test_loader_rejects_unknown_plugin_type_with_index_and_type() -> None:
     with pytest.raises(PluginLoadError, match=r"index 0.*unknown plugin type 'module.Plugin'"):
         load_plugins((PluginConfig(type="module.Plugin", settings={"name": "mystery"}),), runtime(), registry={})
+
+
+def test_builtin_loader_rejects_removed_llm_decision_plugin_type() -> None:
+    with pytest.raises(PluginLoadError, match=r"unknown plugin type 'llm_decision'"):
+        load_plugins((PluginConfig(type="llm_decision"),), runtime())
 
 
 def test_loader_wraps_factory_errors_with_type_and_index() -> None:
@@ -97,7 +102,6 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
     assert isinstance(plugins[1], ServerLogSourcePlugin)
     assert plugins[1].status().details["url"] == "ws://127.0.0.1:8765/server/stream/logs/server"
     assert "?" not in plugins[1].status().details["url"]
-    assert not isinstance(getattr(plugins[1], "provider", None), ApiServerLogEventProvider)
     assert not hasattr(plugins[2], "wrapped")
     assert hasattr(plugins[2], "accept_event")
     assert not hasattr(plugins[2], "handle")

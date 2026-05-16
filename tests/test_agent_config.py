@@ -27,11 +27,13 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
             "plugins": [
                 {
                     "type": "chat_command_rules",
-                    "command": "status",
-                    "action_name": "dst_status",
+                    "settings": {
+                        "command": "status",
+                        "action_name": "dst_status",
+                    },
                 },
                 {
-                    "type": "llm_decision",
+                    "type": "server_log_source",
                     "enabled": False,
                     "settings": {"subscriptions": ["dst.chat.message"]},
                 },
@@ -54,7 +56,7 @@ def test_load_agent_config_reads_json_first_config(tmp_path: Path) -> None:
             settings={"command": "status", "action_name": "dst_status"},
         ),
         PluginConfig(
-            type="llm_decision",
+            type="server_log_source",
             enabled=False,
             settings={"subscriptions": ["dst.chat.message"]},
         ),
@@ -110,6 +112,16 @@ def test_load_agent_config_rejects_top_level_policy_and_plugin_fields(tmp_path: 
         load_agent_config(path)
 
 
+def test_load_agent_config_treats_legacy_observation_fields_as_unknown(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "agent.json",
+        {"message_bus": {}, "plugins": [], "observation_interval_seconds": 5},
+    )
+
+    with pytest.raises(ValueError, match=r"unknown top-level field 'observation_interval_seconds'"):
+        load_agent_config(path)
+
+
 def test_load_agent_config_rejects_missing_or_malformed_plugins(tmp_path: Path) -> None:
     path = write_config(tmp_path / "agent.json", {"message_bus": {}})
 
@@ -127,16 +139,26 @@ def test_load_agent_config_malformed_plugin_error_includes_index_and_field(tmp_p
         load_agent_config(path)
 
 
-def test_load_agent_config_keeps_name_as_regular_plugin_setting(tmp_path: Path) -> None:
+def test_load_agent_config_keeps_nested_name_as_regular_plugin_setting(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "agent.json",
-        {"message_bus": {}, "plugins": [{"type": "chat_command_rules", "name": "custom"}]},
+        {"message_bus": {}, "plugins": [{"type": "chat_command_rules", "settings": {"name": "custom"}}]},
     )
 
     config = load_agent_config(path)
 
     assert config.plugins[0].settings["name"] == "custom"
     assert not hasattr(config.plugins[0], "name")
+
+
+def test_load_agent_config_rejects_top_level_plugin_custom_fields(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "agent.json",
+        {"message_bus": {}, "plugins": [{"type": "chat_command_rules", "name": "custom"}]},
+    )
+
+    with pytest.raises(ValueError, match="unknown plugin configuration field 'name'"):
+        load_agent_config(path)
 
 
 def test_load_agent_config_rejects_unknown_plugin_type_by_default(tmp_path: Path) -> None:
