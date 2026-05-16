@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import threading
@@ -71,20 +72,19 @@ def test_plugin_runtime_accepts_test_doubles_for_public_capabilities() -> None:
             return 7
 
     class FakeChatCapabilities:
-        async def reply(
+        async def send(
             self,
             message: str,
             *,
-            category: str = "agent",
             timeout: float = 10.0,
             context: CapabilityCallContext | None = None,
         ) -> CapabilityResult:
             return CapabilityResult(
                 ok=True,
                 capability="fake-chat",
-                operation="reply",
+                operation="send",
                 elapsed_ms=0.0,
-                response={"message": message, "category": category, "timeout": timeout},
+                response={"message": message, "timeout": timeout},
             )
 
     class FakeServerCapabilities:
@@ -123,7 +123,7 @@ def test_plugin_runtime_accepts_test_doubles_for_public_capabilities() -> None:
         await runtime.sleep(2.5)
         publish_result = await runtime.publish(make_event("event-1"))
         blocking_result = await runtime.run_blocking(lambda value: value + 1, 40)
-        chat_result = await runtime.capabilities.chat.reply("hello")
+        chat_result = await runtime.capabilities.chat.send("hello")
         server_result = await runtime.capabilities.server.status()
         return publish_result, blocking_result, chat_result, server_result
 
@@ -173,7 +173,7 @@ def test_plugin_runtime_defaults_are_production_capabilities() -> None:
     assert runtime.capabilities is not None
 
 
-def test_chat_reply_capability_calls_control_client_and_logs_summary(caplog) -> None:
+def test_chat_send_capability_calls_control_client_with_system_category_and_logs_summary(caplog) -> None:
     class FakeClock:
         def __init__(self) -> None:
             self.value = 100.0
@@ -207,18 +207,18 @@ def test_chat_reply_capability_calls_control_client_and_logs_summary(caplog) -> 
     context = CapabilityCallContext(plugin_name="chat-plugin", correlation_id="corr-1", event_id="event-1")
 
     with caplog.at_level("INFO", logger="test.runtime.capabilities"):
-        result = run(runtime.capabilities.chat.reply("hello token=secret", category="system", timeout=3.0, context=context))
+        result = run(runtime.capabilities.chat.send("hello token=secret", timeout=3.0, context=context))
 
     assert result.ok is True
     assert result.capability == "chat"
-    assert result.operation == "reply"
+    assert result.operation == "send"
     assert result.response == {"ok": True, "body": {"job_id": "job-1"}}
     assert client.calls == [("announce", ("hello token=secret",), {"category": "system", "timeout": 3.0})]
 
     payload = next(record.payload for record in caplog.records if getattr(record, "agent_event", None) == "capability_call_completed")
     assert payload["plugin"] == "chat-plugin"
     assert payload["capability"] == "chat"
-    assert payload["operation"] == "reply"
+    assert payload["operation"] == "send"
     assert payload["status"] == "succeeded"
     assert payload["correlation_id"] == "corr-1"
     assert payload["event_id"] == "event-1"
@@ -226,7 +226,7 @@ def test_chat_reply_capability_calls_control_client_and_logs_summary(caplog) -> 
     assert "secret" not in str(payload)
 
 
-def test_chat_reply_capability_rejects_blank_message_without_calling_client(caplog) -> None:
+def test_chat_send_capability_rejects_blank_message_without_calling_client(caplog) -> None:
     class FakeControlClient:
         def announce(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             raise AssertionError("announce should not be called")
@@ -241,12 +241,12 @@ def test_chat_reply_capability_rejects_blank_message_without_calling_client(capl
     )
 
     with caplog.at_level("INFO", logger="test.runtime.blank"):
-        result = run(runtime.capabilities.chat.reply("   ", context=CapabilityCallContext(plugin_name="rules")))
+        result = run(runtime.capabilities.chat.send("   ", context=CapabilityCallContext(plugin_name="rules")))
 
     assert result == CapabilityResult(
         ok=False,
         capability="chat",
-        operation="reply",
+        operation="send",
         elapsed_ms=result.elapsed_ms,
         error_type="blank_message",
     )
@@ -254,6 +254,16 @@ def test_chat_reply_capability_rejects_blank_message_without_calling_client(capl
     assert payload["status"] == "rejected"
     assert payload["error_type"] == "blank_message"
     assert payload["argument_summary"]["message_length"] == 3
+
+
+def test_chat_send_capability_does_not_expose_category_or_reply_api() -> None:
+    async def fake_publish(event: AgentEvent) -> EventPublishResult:
+        return EventPublishResult(True, event.event_id, "queued")
+
+    runtime = PluginRuntime(publish=fake_publish)
+
+    assert "category" not in inspect.signature(runtime.capabilities.chat.send).parameters
+    assert not hasattr(runtime.capabilities.chat, "reply")
 
 
 def test_capability_returns_failure_result_and_logs_error_type() -> None:
@@ -278,9 +288,10 @@ def test_capability_returns_failure_result_and_logs_error_type() -> None:
         run_blocking=fake_run_blocking,
     )
 
-    result = run(runtime.capabilities.chat.reply("hello"))
+    result = run(runtime.capabilities.chat.send("hello"))
 
     assert result.ok is False
+    assert result.operation == "send"
     assert result.error_type == "connection_failed"
 
 

@@ -27,6 +27,8 @@ class ChatCommandRule:
             object.__setattr__(self, "command", f"!{self.command}")
         if not self.action_name.strip():
             raise ValueError("action_name must be non-empty")
+        if self.action_name == "dst_announce" and "category" in self.arguments:
+            raise ValueError("arguments.category is not supported for dst_announce")
 
 
 class ChatCommandRulePlugin(AgentPluginBase):
@@ -86,9 +88,9 @@ class ChatCommandRulePlugin(AgentPluginBase):
         )
         if rule.action_name == "dst_status":
             status_result = await self.runtime.capabilities.server.status(context=capability_context)
-            reply_result: CapabilityResult | None = None
+            send_result: CapabilityResult | None = None
             if status_result.ok:
-                reply_result = await self.runtime.capabilities.chat.reply(
+                send_result = await self.runtime.capabilities.chat.send(
                     _status_reply_message(status_result.response),
                     context=capability_context,
                 )
@@ -98,7 +100,7 @@ class ChatCommandRulePlugin(AgentPluginBase):
                     "action_name": rule.action_name,
                     "command": rule.command,
                     "server_status_ok": status_result.ok,
-                    "chat_reply_ok": reply_result.ok if reply_result is not None else None,
+                    "chat_send_ok": send_result.ok if send_result is not None else None,
                 },
             )
 
@@ -108,21 +110,14 @@ class ChatCommandRulePlugin(AgentPluginBase):
                 reason="invalid_announce_message",
                 details={"action_name": rule.action_name, "command": rule.command},
             )
-        category = rule.arguments.get("category", "agent")
-        if not isinstance(category, str) or not category.strip():
-            return PluginAck.rejected(
-                reason="invalid_announce_category",
-                details={"action_name": rule.action_name, "command": rule.command},
-            )
         timeout = rule.arguments.get("timeout", 10.0)
         if not isinstance(timeout, int | float) or isinstance(timeout, bool) or timeout <= 0:
             return PluginAck.rejected(
                 reason="invalid_announce_timeout",
                 details={"action_name": rule.action_name, "command": rule.command},
             )
-        reply_result = await self.runtime.capabilities.chat.reply(
+        send_result = await self.runtime.capabilities.chat.send(
             message,
-            category=category,
             timeout=float(timeout),
             context=capability_context,
         )
@@ -131,7 +126,7 @@ class ChatCommandRulePlugin(AgentPluginBase):
             details={
                 "action_name": rule.action_name,
                 "command": rule.command,
-                "chat_reply_ok": reply_result.ok,
+                "chat_send_ok": send_result.ok,
             },
         )
 

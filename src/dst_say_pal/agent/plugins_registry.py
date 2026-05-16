@@ -102,10 +102,13 @@ def _parse_chat_command_rule(raw_rule: object, index: int) -> ChatCommandRule:
         raise ValueError(f"rules[{index}].command must be a non-empty string")
     if not isinstance(action_name, str) or not action_name.strip():
         raise ValueError(f"rules[{index}].action_name must be a non-empty string")
+    arguments = _settings_mapping(raw_rule.get("arguments", {}), f"rules[{index}].arguments")
+    if action_name == "dst_announce" and "category" in arguments:
+        raise ValueError(f"rules[{index}].arguments.category is not supported")
     return ChatCommandRule(
         command=command,
         action_name=action_name,
-        arguments=_settings_mapping(raw_rule.get("arguments", {}), f"rules[{index}].arguments"),
+        arguments=arguments,
         rationale=_optional_string(raw_rule.get("rationale"), f"rules[{index}].rationale"),
     )
 

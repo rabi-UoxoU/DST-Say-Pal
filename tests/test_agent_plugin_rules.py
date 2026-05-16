@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
+from dst_say_pal.agent.config import PluginConfig
 from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, SERVER_LOG_CONDITION_EVENT, AgentEvent
 from dst_say_pal.agent.log_events import LOBBY_DISCONNECT_CATEGORY
 from dst_say_pal.agent.plugin_regex_rules import (
@@ -11,6 +14,7 @@ from dst_say_pal.agent.plugin_regex_rules import (
     ServerLogConditionRule,
     ServerLogConditionRulePlugin,
 )
+from dst_say_pal.agent.plugins_registry import create_chat_command_rules_plugin
 from dst_say_pal.agent.plugins_core import PluginAckStatus, PluginContext
 from dst_say_pal.agent.plugins_runtime import CapabilityResult
 
@@ -25,18 +29,17 @@ def plugin_context() -> PluginContext:
 
 class FakeChatCapabilities:
     def __init__(self) -> None:
-        self.replies: list[dict[str, Any]] = []
+        self.sends: list[dict[str, Any]] = []
 
-    async def reply(
+    async def send(
         self,
         message: str,
         *,
-        category: str = "agent",
         timeout: float = 10.0,
         context: object | None = None,
     ) -> CapabilityResult:
-        self.replies.append({"message": message, "category": category, "timeout": timeout, "context": context})
-        return CapabilityResult(ok=True, capability="chat", operation="reply", elapsed_ms=1.0)
+        self.sends.append({"message": message, "timeout": timeout, "context": context})
+        return CapabilityResult(ok=True, capability="chat", operation="send", elapsed_ms=1.0)
 
 
 class FakeServerCapabilities:
@@ -104,7 +107,8 @@ def test_chat_command_rule_plugin_accepts_status_match_and_calls_capabilities() 
     assert result.status is PluginAckStatus.ACCEPTED
     assert result.reason == "chat_command_rule_matched"
     assert runtime.capabilities.server.status_calls == 1
-    assert runtime.capabilities.chat.replies[0]["message"] == "Server status: running"
+    assert result.details["chat_send_ok"] is True
+    assert runtime.capabilities.chat.sends[0]["message"] == "Server status: running"
 
 
 def test_chat_command_rule_plugin_returns_no_action_for_unmatched_message() -> None:
@@ -123,7 +127,7 @@ def test_chat_command_rule_plugin_supports_announce_via_capability() -> None:
             ChatCommandRule(
                 command="announce",
                 action_name="dst_announce",
-                arguments={"message": "Server maintenance soon", "category": "ops", "timeout": 3.5},
+                arguments={"message": "Server maintenance soon", "timeout": 3.5},
             )
         ],
         runtime=runtime,  # type: ignore[arg-type]
@@ -132,10 +136,28 @@ def test_chat_command_rule_plugin_supports_announce_via_capability() -> None:
     result = run(plugin.accept_event(chat_event("!announce"), plugin_context()))
 
     assert result.status is PluginAckStatus.ACCEPTED
-    assert result.details["chat_reply_ok"] is True
-    assert runtime.capabilities.chat.replies[0]["message"] == "Server maintenance soon"
-    assert runtime.capabilities.chat.replies[0]["category"] == "ops"
-    assert runtime.capabilities.chat.replies[0]["timeout"] == 3.5
+    assert result.details["chat_send_ok"] is True
+    assert runtime.capabilities.chat.sends[0]["message"] == "Server maintenance soon"
+    assert "category" not in runtime.capabilities.chat.sends[0]
+    assert runtime.capabilities.chat.sends[0]["timeout"] == 3.5
+
+
+def test_chat_command_rule_plugin_rejects_announce_category_argument() -> None:
+    config = PluginConfig(
+        type="chat_command_rules",
+        settings={
+            "rules": [
+                {
+                    "command": "announce",
+                    "action_name": "dst_announce",
+                    "arguments": {"message": "Server maintenance soon", "category": "ops"},
+                }
+            ]
+        },
+    )
+
+    with pytest.raises(ValueError, match=r"rules\[0\]\.arguments\.category"):
+        create_chat_command_rules_plugin(config, runtime=FakeRuntime())  # type: ignore[arg-type]
 
 
 def test_chat_command_rule_plugin_rejects_unsupported_action() -> None:

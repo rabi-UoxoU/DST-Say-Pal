@@ -33,6 +33,7 @@ EventPublisher = Callable[[AgentEvent], Awaitable[EventPublishResult]]
 Sleep = Callable[[float], Awaitable[None]]
 ControlClientFactory = Callable[[], ControlClient]
 RunBlocking = Callable[..., Awaitable[Any]]
+FIXED_CHAT_CATEGORY = "system"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,11 +54,10 @@ class CapabilityResult:
 
 
 class ChatCapabilities(Protocol):
-    async def reply(
+    async def send(
         self,
         message: str,
         *,
-        category: str = "agent",
         timeout: float = 10.0,
         context: CapabilityCallContext | None = None,
     ) -> CapabilityResult: ...
@@ -164,17 +164,16 @@ class _RuntimeCapabilityBase:
 
 
 class _ControlChatCapabilities(_RuntimeCapabilityBase):
-    async def reply(
+    async def send(
         self,
         message: str,
         *,
-        category: str = "agent",
         timeout: float = 10.0,
         context: CapabilityCallContext | None = None,
     ) -> CapabilityResult:
         argument_summary = {
             "message_length": len(message),
-            "category": category,
+            "category": FIXED_CHAT_CATEGORY,
             "timeout": timeout,
         }
         started_at = _clock_time(self._clock)
@@ -182,7 +181,7 @@ class _ControlChatCapabilities(_RuntimeCapabilityBase):
             result = CapabilityResult(
                 ok=False,
                 capability="chat",
-                operation="reply",
+                operation="send",
                 elapsed_ms=_elapsed_ms(started_at, _clock_time(self._clock)),
                 error_type="blank_message",
             )
@@ -198,14 +197,14 @@ class _ControlChatCapabilities(_RuntimeCapabilityBase):
             response = await self._run_blocking(
                 self._control_client_factory().announce,
                 message,
-                category=category,
+                category=FIXED_CHAT_CATEGORY,
                 timeout=timeout,
             )
         except ControlClientError as exc:
             result = CapabilityResult(
                 ok=False,
                 capability="chat",
-                operation="reply",
+                operation="send",
                 elapsed_ms=_elapsed_ms(started_at, _clock_time(self._clock)),
                 error_type=exc.error_type,
             )
@@ -220,7 +219,7 @@ class _ControlChatCapabilities(_RuntimeCapabilityBase):
         result = CapabilityResult(
             ok=True,
             capability="chat",
-            operation="reply",
+            operation="send",
             elapsed_ms=_elapsed_ms(started_at, _clock_time(self._clock)),
             response=response if isinstance(response, Mapping) else None,
         )
