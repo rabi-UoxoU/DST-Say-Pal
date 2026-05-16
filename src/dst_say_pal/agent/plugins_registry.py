@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from dst_say_pal.agent.config import PluginConfig
+from dst_say_pal.agent.plugin_chat_llm import create_chat_llm_plugin
 from dst_say_pal.agent.plugin_regex_rules import ChatCommandRule, ChatCommandRulePlugin
 from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import AgentPlugin, AgentPluginBase, PluginStatus
@@ -151,6 +152,7 @@ BUILTIN_PLUGIN_REGISTRY: dict[str, PluginFactory] = {
     "server_log_source": create_server_log_source_plugin,
     "chat_command_rules": create_chat_command_rules_plugin,
     "server_update_check": create_server_update_check_plugin,
+    "chat_llm": create_chat_llm_plugin,
 }
 
 BUILTIN_PLUGIN_TYPES = frozenset(BUILTIN_PLUGIN_REGISTRY)

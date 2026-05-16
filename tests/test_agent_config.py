@@ -94,6 +94,19 @@ def test_plugin_config_safe_dict_does_not_expose_configured_name() -> None:
     }
 
 
+def test_plugin_config_safe_dict_redacts_nested_api_keys() -> None:
+    safe_config = PluginConfig(
+        type="chat_llm",
+        settings={
+            "chat": {"api_key": "secret-chat-key"},
+            "embeddings": {"api_key": "secret-embedding-key"},
+        },
+    ).to_safe_dict()
+
+    assert safe_config["settings"]["chat"]["api_key"] == "[REDACTED]"  # type: ignore[index]
+    assert safe_config["settings"]["embeddings"]["api_key"] == "[REDACTED]"  # type: ignore[index]
+
+
 def test_load_agent_config_rejects_message_bus_enabled(tmp_path: Path) -> None:
     path = write_config(tmp_path / "agent.json", {"message_bus": {"enabled": True}, "plugins": []})
 
@@ -184,5 +197,6 @@ def test_agent_config_example_loads() -> None:
         "server_chat_log_source",
         "server_log_source",
         "chat_command_rules",
+        "chat_llm",
         "server_update_check",
     ]

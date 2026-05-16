@@ -1,5 +1,6 @@
 *.json
 references/
+knowledge/
 .agent/
 AGENTS.md
 

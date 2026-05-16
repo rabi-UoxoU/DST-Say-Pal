@@ -10,6 +10,7 @@ from dst_say_pal.agent.plugins_runtime import PluginRuntime
 from dst_say_pal.agent.plugins_core import AgentPluginBase
 from dst_say_pal.agent.plugin_server_chat_log_source import ServerChatLogSourcePlugin
 from dst_say_pal.agent.plugin_server_log_source import ServerLogSourcePlugin
+from dst_say_pal.agent.plugin_chat_llm import ChatLlmPlugin
 
 
 async def noop_publish(event) -> EventPublishResult:
@@ -26,6 +27,7 @@ def test_builtin_registry_exposes_static_plugin_types() -> None:
         "server_log_source",
         "chat_command_rules",
         "server_update_check",
+        "chat_llm",
     } == BUILTIN_PLUGIN_TYPES
     assert "llm_decision" not in BUILTIN_PLUGIN_TYPES
 
@@ -105,3 +107,31 @@ def test_builtin_loader_creates_runtime_aware_source_and_rule_plugins() -> None:
     assert not hasattr(plugins[2], "wrapped")
     assert hasattr(plugins[2], "accept_event")
     assert not hasattr(plugins[2], "handle")
+
+
+def test_builtin_loader_creates_chat_llm_plugin() -> None:
+    plugins = load_plugins(
+        (
+            PluginConfig(
+                type="chat_llm",
+                settings={
+                    "activation_words": ["助手", "Pal", "帕鲁"],
+                    "chat": {
+                        "base_url": "https://api.example.test/v1",
+                        "model": "chat-model",
+                        "api_key": "secret-chat-key",
+                    },
+                    "embeddings": {
+                        "base_url": "https://api.example.test/v1",
+                        "model": "embedding-model",
+                        "api_key": "secret-embedding-key",
+                    },
+                },
+            ),
+        ),
+        runtime(),
+    )
+
+    assert len(plugins) == 1
+    assert isinstance(plugins[0], ChatLlmPlugin)
+    assert plugins[0].type == "chat_llm"

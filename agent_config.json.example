@@ -28,6 +28,51 @@
       }
     },
     {
+      "type": "chat_llm",
+      "enabled": false,
+      "settings": {
+        "activation_words": ["助手", "Pal", "帕鲁"],
+        "activation_window_seconds": 120,
+        "per_player_cooldown_seconds": 2.0,
+        "max_input_length": 500,
+        "max_reply_length": 300,
+        "send_timeout_seconds": 10.0,
+        "system_prompt": "你是 DST 服务器聊天助手，请用简洁中文回答玩家问题。涉及服务器规则和本服信息时优先依据知识库内容，不要编造规则。",
+        "chat": {
+          "base_url": "https://api.example.test/v1",
+          "model": "chat-model",
+          "api_key": "replace-with-chat-api-key",
+          "timeout_seconds": 20.0,
+          "temperature": 0.2
+        },
+        "embeddings": {
+          "base_url": "https://api.example.test/v1",
+          "model": "embedding-model",
+          "api_key": "replace-with-embeddings-api-key",
+          "timeout_seconds": 20.0
+        },
+        "rag": {
+          "enabled": true,
+          "fallback_text": "当前 RAG 不可用或知识库为空，请明确告知玩家无法基于知识库回答，并仅提供通用建议。",
+          "knowledge_dir": "./knowledge/md",
+          "top_k": 4,
+          "min_similarity": 0.25,
+          "max_snippet_chars": 3000,
+          "chunk_target_size": 900,
+          "chunk_overlap": 120,
+          "index": {
+            "provider": "sqlite",
+            "path": "./knowledge/index.db"
+          }
+        },
+        "recent_chat": {
+          "enabled": true,
+          "max_items": 8,
+          "max_chars": 1200
+        }
+      }
+    },
+    {
       "type": "server_update_check",
       "enabled": true,
       "settings": {

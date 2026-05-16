@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
+from dst_say_pal.agent.context import redact_sensitive
+
 
 DEFAULT_API_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_EVENT_QUEUE_SIZE = 100
@@ -28,7 +30,6 @@ _REJECTED_TOP_LEVEL_CONFIG_KEYS = frozenset(
         "action_allowlist",
         "action-allowlist",
         "actionAllowlist",
-        "ignored_players",
         "ignored_messages",
         "ignored_categories",
         "sensitive_action_policy",
@@ -108,7 +109,7 @@ class PluginConfig:
         return {
             "type": self.type,
             "enabled": self.enabled,
-            "settings": dict(self.settings),
+            "settings": redact_sensitive(dict(self.settings)),
         }
 
 
