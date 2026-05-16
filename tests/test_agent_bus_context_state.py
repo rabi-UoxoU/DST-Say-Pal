@@ -24,7 +24,7 @@ class AuditPlugin:
         )
 
 
-class NoActionPlugin:
+class NoopPlugin:
     name = "noop"
     subscriptions = frozenset({"*"})
 
@@ -65,7 +65,7 @@ def server_log_event(event_id: str = "log-1") -> AgentEvent:
 def test_event_bus_updates_context_window_with_events_and_plugin_outcomes() -> None:
     async def scenario() -> ContextWindow:
         context = ContextWindow(max_chats=5, max_observations=5, max_audit_records=5)
-        bus = AgentEventBus(plugins=(NoActionPlugin(),), context_window=context)
+        bus = AgentEventBus(plugins=(NoopPlugin(),), context_window=context)
         await bus.start()
         await bus.publish(chat_event())
         await bus.publish(server_log_event())
@@ -105,7 +105,7 @@ def test_event_bus_state_and_context_do_not_leak_plugin_raw_logs() -> None:
 def test_event_bus_process_local_state_suppresses_duplicate_within_process() -> None:
     async def scenario() -> tuple[dict[str, object], dict[str, object], InMemoryAgentState]:
         state = InMemoryAgentState()
-        bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
+        bus = AgentEventBus(plugins=(NoopPlugin(),), state=state)
         await bus.start()
         first = await bus.publish(chat_event("chat-process-local"))
         second = await bus.publish(chat_event("chat-process-local"))
@@ -124,7 +124,7 @@ def test_event_bus_process_local_state_suppresses_duplicate_within_process() -> 
 def test_event_bus_process_local_state_does_not_suppress_duplicate_after_restart() -> None:
     async def first_run() -> InMemoryAgentState:
         state = InMemoryAgentState()
-        bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
+        bus = AgentEventBus(plugins=(NoopPlugin(),), state=state)
         await bus.start()
         await bus.publish(chat_event("chat-after-restart"))
         await bus.shutdown()
@@ -132,7 +132,7 @@ def test_event_bus_process_local_state_does_not_suppress_duplicate_after_restart
 
     async def second_run() -> tuple[dict[str, object], InMemoryAgentState]:
         state = InMemoryAgentState()
-        bus = AgentEventBus(plugins=(NoActionPlugin(),), state=state)
+        bus = AgentEventBus(plugins=(NoopPlugin(),), state=state)
         await bus.start()
         result = await bus.publish(chat_event("chat-after-restart"))
         await bus.shutdown()
