@@ -219,11 +219,9 @@ class OpenAIChatClient:
         config: ChatProviderConfig,
         *,
         transport: JsonPostTransport | None = None,
-        max_reply_length: int = 300,
     ) -> None:
         self.config = config
         self.transport = transport or _stdlib_json_post
-        self.max_reply_length = max_reply_length
 
     async def complete(self, messages: Sequence[Mapping[str, str]]) -> ModelTextResult:
         if self.config.api_key is None or not self.config.api_key.strip():
@@ -256,7 +254,7 @@ class OpenAIChatClient:
             text = message.get("content")
             if not isinstance(text, str) or not text.strip():
                 return ModelTextResult(ok=False, error_type="empty_reply")
-            return ModelTextResult(ok=True, text=_sanitize_model_reply(text, self.max_reply_length))
+            return ModelTextResult(ok=True, text=text)
         except Exception:
             return ModelTextResult(ok=False, error_type="malformed_json")
 
@@ -890,7 +888,7 @@ class PromptBuilder:
         recent_chat: Sequence[RecentChatItem],
         rag: RagRetrieveResult,
     ) -> tuple[dict[str, str], ...]:
-        safe_prompt = str(redact_sensitive(_bound_text(prompt, self.config.max_input_length)))
+        bounded_prompt = _bound_text(prompt, self.config.max_input_length)
         system = (
             f"{self.config.system_prompt}\n"
             "回答必须简洁、中文优先。服务器规则、本服配置和活动说明必须优先依据 Markdown 知识片段；"
@@ -898,17 +896,17 @@ class PromptBuilder:
         )
         context_parts: list[str] = []
         if player_name:
-            context_parts.append(f"当前玩家：{redact_sensitive(player_name, max_text_length=80)}")
+            context_parts.append(f"当前玩家：{_bound_text(_normalize_text(player_name), 80)}")
         recent_text = self._format_recent_chat(recent_chat)
         if recent_text:
             context_parts.append(f"当前玩家最近对话：\n{recent_text}")
         if rag.using_fallback:
-            context_parts.append(f"RAG fallback：\n{redact_sensitive(rag.fallback_text or '', max_text_length=600)}")
+            context_parts.append(f"RAG fallback：\n{_bound_text(rag.fallback_text or '', 600)}")
         else:
             context_parts.append(f"Markdown 知识片段：\n{self._format_snippets(rag.snippets)}")
         context = "\n\n".join(str(part) for part in context_parts if str(part).strip())
-        context = _bound_text(context, max(1000, self.max_prompt_chars - len(system) - len(safe_prompt) - 200))
-        user = f"{context}\n\n玩家问题：\n{safe_prompt}".strip()
+        context = _bound_text(context, max(1000, self.max_prompt_chars - len(system) - len(bounded_prompt) - 200))
+        user = f"{context}\n\n玩家问题：\n{bounded_prompt}".strip()
         return (
             {"role": "system", "content": _bound_text(system, 2000)},
             {"role": "user", "content": _bound_text(user, self.max_prompt_chars)},
@@ -921,7 +919,7 @@ class PromptBuilder:
         used = 0
         for item in reversed(recent_chat):
             label = "玩家" if item.role == "player" else "助手"
-            text = str(redact_sensitive(item.text, max_text_length=300))
+            text = _bound_text(_normalize_text(item.text), 300)
             line = f"{label}: {text}"
             if used + len(line) > self.config.recent_chat.max_chars:
                 break
@@ -937,7 +935,7 @@ class PromptBuilder:
         for result in snippets[: self.config.rag.top_k]:
             if remaining <= 0:
                 break
-            text = str(redact_sensitive(result.to_prompt_snippet(remaining), max_text_length=remaining))
+            text = result.to_prompt_snippet(remaining)
             parts.append(text)
             remaining -= len(text)
         return "\n\n".join(parts)
@@ -962,7 +960,7 @@ class ChatLlmPlugin(AgentPluginBase):
         self.config = config
         self.runtime = runtime
         self.chat_client = chat_client or (
-            OpenAIChatClient(config.chat, max_reply_length=config.max_reply_length) if config.chat is not None else None
+            OpenAIChatClient(config.chat) if config.chat is not None else None
         )
         self.embeddings_client = embeddings_client or OpenAIEmbeddingClient(config.embeddings)
         self.rag_service = rag_service or self._build_rag_service()
@@ -1358,8 +1356,12 @@ def _normalize_chunk_text(text: str) -> str:
 
 
 def _sanitize_model_reply(text: str, max_length: int) -> str:
-    redacted = str(redact_sensitive(_normalize_text(text), max_text_length=max_length))
-    return _bound_text(redacted, max_length).strip()
+    return _bound_text(_normalize_text(_strip_think_blocks(text)), max_length).strip()
+
+
+def _strip_think_blocks(text: str) -> str:
+    without_closed_blocks = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    return re.sub(r"<think\b[^>]*>.*\Z", "", without_closed_blocks, flags=re.IGNORECASE | re.DOTALL)
 
 
 def _bound_text(text: str, max_chars: int) -> str:

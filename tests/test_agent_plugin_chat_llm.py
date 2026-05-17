@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -11,7 +12,9 @@ from dst_say_pal.agent.event_model import CHAT_MESSAGE_EVENT, AgentEvent
 from dst_say_pal.agent.plugin_chat_llm import (
     ChatLlmConfig,
     ChatLlmPlugin,
+    ChatProviderConfig,
     ModelTextResult,
+    OpenAIChatClient,
     RagRetrieveResult,
 )
 from dst_say_pal.agent.plugins_core import PluginAckStatus, PluginContext
@@ -102,12 +105,13 @@ def make_runtime(clock: FakeClock, chat_capabilities: FakeChatCapabilities) -> P
     )
 
 
-def base_config(*, cooldown: float = 0.0) -> ChatLlmConfig:
+def base_config(*, cooldown: float = 0.0, max_reply_length: int = 300) -> ChatLlmConfig:
     return ChatLlmConfig.from_settings(
         {
             "activation_words": ["助手", "Pal", "帕鲁"],
             "activation_window_seconds": 60,
             "per_player_cooldown_seconds": cooldown,
+            "max_reply_length": max_reply_length,
             "chat": {
                 "base_url": "https://api.example.test/v1",
                 "model": "chat-model",
@@ -224,3 +228,113 @@ def test_chat_llm_prompt_includes_fallback_and_current_player_history_only() -> 
     assert "当前 RAG 不可用或知识库为空" in prompt
     assert "记住A" in prompt
     assert "记住B" not in prompt
+
+
+def test_chat_llm_preserves_path_shaped_text_in_prompt_and_reply() -> None:
+    async def scenario() -> tuple[str, str]:
+        clock = FakeClock()
+        chat_capabilities = FakeChatCapabilities()
+        chat_client = FakeChatClient("可以使用 /help 查看命令。")
+        plugin = ChatLlmPlugin(
+            base_config(),
+            runtime=make_runtime(clock, chat_capabilities),
+            chat_client=chat_client,
+            rag_service=FakeRagService(),  # type: ignore[arg-type]
+        )
+
+        ack = await plugin.accept_event(chat_event("助手 /help 怎么用", event_id="path-1"), PluginContext("corr-path-1"))
+        assert ack.status is PluginAckStatus.ACCEPTED
+        await asyncio.gather(*list(plugin._tasks))
+        model_prompt = "\n".join(item["content"] for item in chat_client.messages[-1])
+        sent_message = chat_capabilities.sends[-1]["message"]
+        return model_prompt, sent_message
+
+    model_prompt, sent_message = run(scenario())
+
+    assert "/help" in model_prompt
+    assert "/help" in sent_message
+    assert "[REDACTED_PATH]" not in model_prompt
+    assert "[REDACTED_PATH]" not in sent_message
+
+
+def test_openai_chat_client_returns_full_raw_content() -> None:
+    long_content = "x" * 500
+
+    async def transport(
+        url: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, Any],
+        timeout: float,
+    ) -> tuple[int, Mapping[str, str], bytes]:
+        body = {"choices": [{"message": {"content": long_content}}]}
+        return 200, {}, json.dumps(body).encode("utf-8")
+
+    client = OpenAIChatClient(
+        ChatProviderConfig(
+            base_url="https://api.example.test/v1",
+            model="chat-model",
+            api_key="secret-chat-key",
+        ),
+        transport=transport,
+    )
+
+    result = run(client.complete(({"role": "user", "content": "hi"},)))
+
+    assert result == ModelTextResult(ok=True, text=long_content)
+    assert "...[truncated]" not in (result.text or "")
+
+
+@pytest.mark.parametrize(
+    ("model_reply", "expected_sent"),
+    [
+        ("<think>hidden reasoning</think> visible answer", "visible answer"),
+        ("visible answer <think>hidden reasoning", "visible answer"),
+        ("<THINK>hidden reasoning</ThInK> visible answer", "visible answer"),
+        ("<think>first</think> one <think>second</think> two", "one two"),
+    ],
+)
+def test_chat_llm_strips_think_blocks_before_sending(model_reply: str, expected_sent: str) -> None:
+    sent_messages, last_error = _send_model_reply(model_reply)
+
+    assert sent_messages == [expected_sent]
+    assert last_error is None
+
+
+def test_chat_llm_strips_long_think_before_reply_length_bound() -> None:
+    sent_messages, last_error = _send_model_reply(f"<think>{'x' * 500}</think> ok", max_reply_length=20)
+
+    assert sent_messages == ["ok"]
+    assert last_error is None
+
+
+def test_chat_llm_does_not_send_unclosed_long_thinking_text() -> None:
+    sent_messages, last_error = _send_model_reply(f"<think>{'x' * 500}", max_reply_length=20)
+
+    assert sent_messages == []
+    assert last_error == "empty_reply"
+
+
+def test_chat_llm_still_truncates_long_visible_reply() -> None:
+    sent_messages, last_error = _send_model_reply("abcdefghijklmnopqrstuvwxyz", max_reply_length=20)
+
+    assert sent_messages == ["abcdef...[truncated]"]
+    assert last_error is None
+
+
+def _send_model_reply(model_reply: str, *, max_reply_length: int = 300) -> tuple[list[str], str | None]:
+    async def scenario() -> tuple[list[str], str | None]:
+        clock = FakeClock()
+        chat_capabilities = FakeChatCapabilities()
+        plugin = ChatLlmPlugin(
+            base_config(max_reply_length=max_reply_length),
+            runtime=make_runtime(clock, chat_capabilities),
+            chat_client=FakeChatClient(model_reply),
+            rag_service=FakeRagService(),  # type: ignore[arg-type]
+        )
+
+        ack = await plugin.accept_event(chat_event("助手 你好", event_id="sanitize-1"), PluginContext("corr-sanitize-1"))
+        assert ack.status is PluginAckStatus.ACCEPTED
+        await asyncio.gather(*list(plugin._tasks))
+        return [item["message"] for item in chat_capabilities.sends], plugin._last_error
+
+    return run(scenario())
