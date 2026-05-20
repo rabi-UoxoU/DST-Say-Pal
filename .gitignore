@@ -1,7 +1,7 @@
 *.json
 references/
 knowledge/
-.agent/
+.agents/
 AGENTS.md
 
 # Python bytecode and caches
